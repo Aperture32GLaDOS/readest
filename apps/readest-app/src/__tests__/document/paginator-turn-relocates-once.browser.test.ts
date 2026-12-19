@@ -27,14 +27,13 @@ const makeBook = (dir: string, writingMode: string) => {
   };
 };
 
-// A section of `columns` columns, one block each.
+// A section of `columns` columns, one block each. Each block fills a column:
+// a forced break in a two-column spread would start the next spread.
 const makeColumns = (name: string, columns: number) => {
   const html = `<?xml version="1.0" encoding="utf-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml"><head><style>body { font: 16px/1.5 serif; }</style></head>
-<body>${Array.from(
-    { length: columns },
-    (_, i) => `<div${i ? ' style="break-before: column"' : ''}>${name} column ${i}</div>`,
-  ).join('')}</body></html>`;
+<html xmlns="http://www.w3.org/1999/xhtml"><head><style>body { font: 16px/1.5 serif; }
+div { height: calc(var(--available-height) * 1px); }</style></head>
+<body>${Array.from({ length: columns }, (_, i) => `<div>${name} column ${i}</div>`).join('')}</body></html>`;
   const src = URL.createObjectURL(new Blob([html], { type: 'application/xhtml+xml' }));
   return { id: name, linear: 'yes', size: html.length, load: async () => src };
 };
@@ -48,7 +47,8 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cases = [
   { name: 'left to right', dir: 'ltr', writingMode: 'horizontal-tb', step: 1 },
   { name: 'right to left', dir: 'rtl', writingMode: 'horizontal-tb', step: -1 },
-  { name: 'vertical', dir: 'ltr', writingMode: 'vertical-rl', step: 1 },
+  // one column: a landscape spread lays vertical pages side by side instead
+  { name: 'vertical', dir: 'ltr', writingMode: 'vertical-rl', step: 1, columns: 1 },
 ];
 
 describe('Paginator page turn', () => {
@@ -59,8 +59,9 @@ describe('Paginator page turn', () => {
     await import('foliate-js/paginator.js');
   }, 30000);
 
-  const open = async (book: Book) => {
+  const open = async (book: Book, columns = 2) => {
     paginator = document.createElement('foliate-paginator') as Paginator;
+    paginator.setAttribute('max-column-count', String(columns));
     Object.assign(paginator.style, {
       width: '800px',
       height: '600px',
@@ -84,8 +85,8 @@ describe('Paginator page turn', () => {
     paginator?.remove();
   });
 
-  it.each(cases)('relocates once per turn ($name)', async ({ dir, writingMode }) => {
-    await open(makeBook(dir, writingMode));
+  it.each(cases)('relocates once per turn ($name)', async ({ dir, writingMode, columns }) => {
+    await open(makeBook(dir, writingMode), columns);
     await paginator.next();
     await wait(600);
     expect(relocates.map((d) => d.reason)).toEqual(['page']);
@@ -99,8 +100,9 @@ describe('Paginator page turn', () => {
     dir,
     writingMode,
     step,
+    columns,
   }) => {
-    await open(makeBook(dir, writingMode));
+    await open(makeBook(dir, writingMode), columns);
     await paginator.next();
     await wait(600);
     const container = paginator.shadowRoot!.getElementById('container')!;

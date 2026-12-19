@@ -114,14 +114,19 @@ export const isSameLang = (lang1?: string | null, lang2?: string | null): boolea
 export const isValidLang = (lang?: string) => {
   if (!lang) return false;
   if (typeof lang !== 'string') return false;
-  if (['und', 'mul', 'mis', 'zxx'].includes(lang)) return false;
+  // Compare the normalized code: language tags are case-insensitive, and
+  // `und`, `mul`, `mis` and `zxx` are themselves listed in ISO 639-2, so an
+  // `UND` or `und-Latn` that slipped past this check would count as valid.
   const code = normalizedLangCode(lang);
-  return iso6392.some((l) => l.iso6391 === code || l.iso6392B === code);
+  if (['und', 'mul', 'mis', 'zxx'].includes(code)) return false;
+  return iso6392.some((l) => l.iso6391 === code || l.iso6392B === code || l.iso6392T === code);
 };
 
+// Converts the base subtag and keeps any region: `zho-CN` → `zh-CN`.
 export const code6392to6391 = (code: string): string => {
-  const lang = iso6392.find((l) => l.iso6392B === code);
-  return lang?.iso6391 || '';
+  const [base, ...rest] = code.split('-');
+  const lang = iso6392.find((l) => l.iso6392B === base || l.iso6392T === base);
+  return lang?.iso6391 ? [lang.iso6391, ...rest].join('-') : '';
 };
 
 const commonIndivToMacro: Record<string, string> = {
@@ -143,23 +148,32 @@ export const code6393to6391 = (code: string): string => {
 
 export const getLanguageName = (code: string): string => {
   const lang = normalizedLangCode(code);
-  const language = iso6392.find((l) => l.iso6391 === lang || l.iso6392B === lang);
+  const language = iso6392.find(
+    (l) => l.iso6391 === lang || l.iso6392B === lang || l.iso6392T === lang,
+  );
   return language ? language.name : lang;
 };
 
+const SCRIPT_LANG_CHARS =
+  /[\p{Script=Hebrew}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u;
+const countMatches = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 0;
+
+// Untagged or `en` text switches to the language of its script only when that
+// script carries most of the words: an English novel that types 一 for a dash
+// must not have the paragraph read by a Chinese voice. A run of Latin or Hebrew
+// letters is one word, and so is each CJK character.
 export const inferLangFromScript = (text: string, lang: string): string => {
-  if (!lang || lang === 'en') {
-    if (/[\p{Script=Hebrew}]/u.test(text)) {
-      return 'he';
-    } else if (/[\p{Script=Hangul}]/u.test(text)) {
-      return 'ko';
-    } else if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) {
-      return 'ja';
-    } else if (/[\p{Script=Han}]/u.test(text)) {
-      return 'zh';
-    }
-  }
-  return lang;
+  if ((lang && lang !== 'en') || !SCRIPT_LANG_CHARS.test(text)) return lang;
+  const latinWords = countMatches(text, /\p{Script=Latin}+/gu);
+  if (countMatches(text, /\p{Script=Hebrew}+/gu) > latinWords) return 'he';
+  const cjkChars = countMatches(
+    text,
+    /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/gu,
+  );
+  if (cjkChars <= latinWords) return lang;
+  if (/\p{Script=Hangul}/u.test(text)) return 'ko';
+  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
+  return 'zh';
 };
 
 // How much text detectLanguage reads before stripping noise. Callers may pass a

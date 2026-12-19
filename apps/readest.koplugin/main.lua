@@ -800,6 +800,10 @@ function ReadestSync:showSyncInfo()
         _("Identifiers"),
         #info.identifiers > 0 and table.concat(info.identifiers, ", ") or placeholder,
     })
+    -- KOReader's KOSync "File name" checksum hashes this name; Readest's Sync
+    -- Info shows the one it hashes, so the two can be matched (#7864).
+    local _dir, filename = require("util").splitFilePathName(self.ui.document.file)
+    table.insert(kv_pairs, { _("File Name"), filename ~= "" and filename or placeholder })
     table.insert(kv_pairs, { _("Last Synced"), last_synced_label })
 
     UIManager:show(KeyValuePage:new{
@@ -1219,9 +1223,12 @@ function ReadestSync:onAnnotationsModified(items)
     -- deleted item at items[1]. Capture a tombstone now, before the item is gone
     -- for good — the push walk only sees live annotations, so without this the
     -- deletion never reaches the server (issue #4119, push direction).
-    if self.settings.access_token and items and items.index_modified
-            and items.index_modified < 0 and items[1] then
-        SyncAnnotations:recordDeletion(self.ui.doc_settings, items[1])
+    if items and items.index_modified and items.index_modified < 0 then
+        if self.settings.access_token and items[1] then
+            SyncAnnotations:recordDeletion(self.ui.doc_settings, items[1])
+        end
+    elseif items then
+        SyncAnnotations:assignNoteId(self.ui, items)
     end
     if self.settings.auto_sync and self.settings.access_token then
         UIManager:nextTick(function()

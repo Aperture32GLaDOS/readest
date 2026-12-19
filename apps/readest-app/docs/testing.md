@@ -36,12 +36,13 @@ runs the same app code. happy-dom reports another window size, so tests that
 reach `useResponsiveSize` stay on jsdom, as do selection, Range and XPointer
 tests that happy-dom does not run the same way.
 
-Unit tests use at most **four workers**, including the full pre-push suite,
-matching PR CI. Higher concurrency can make CPU-heavy tests exceed the default
-five-second timeout on shared machines (#7239).
+In CI (`CI` set), unit tests use **four workers**. Locally, including the full
+pre-push suite, they use three quarters of the available CPUs, at least one and
+at most 12. Higher concurrency can make CPU-heavy tests exceed the default
+five-second timeout when other work shares the machine (#7239).
 
-Use `pnpm test --run --maxWorkers=2` to lower concurrency, or
-`VITEST_MAX_WORKERS=2 git push` to apply it to the pre-push hook. Vitest's
+Use `pnpm test --run --maxWorkers=4` to lower concurrency, or
+`VITEST_MAX_WORKERS=4 git push` to apply it to the pre-push hook. Vitest's
 `VITEST_MAX_WORKERS` environment variable takes precedence over the config and
 CLI flag. Keep timeouts unchanged when investigating contention, and compare
 complete runs rather than treating isolated retries as a passing full suite.
@@ -58,6 +59,14 @@ pnpm test:browser
 - **Pattern:** `src/**/*.browser.test.ts`
 - **Browser:** Chromium (headless, via `@vitest/browser-playwright`)
 - **Use for:** WASM modules (e.g. `@tursodatabase/database-wasm`), Web Worker integration such as bundled dictionary plugins, and browser-specific storage APIs.
+
+### WebKit (`pnpm test:browser:webkit`)
+
+The macOS and iOS apps render in WebKit, which lays pages out differently from Chromium: it cuts anything taller than a page where it falls, where Chromium moves it whole. A browser test of a rule only WebKit needs passes in Chromium either way, so list it in `vitest.browser.webkit.config.mts` too. CI runs those tests in WebKit after the Chromium run.
+
+```bash
+pnpm test:browser:webkit
+```
 
 ## Tauri Integration Tests (`pnpm test:tauri`)
 

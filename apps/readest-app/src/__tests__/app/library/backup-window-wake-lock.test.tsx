@@ -18,7 +18,8 @@ vi.mock('@/hooks/useFileSelector', () => ({
   useFileSelector: () => ({ selectFiles: mocks.selectFiles }),
 }));
 vi.mock('@/store/libraryStore', () => ({
-  useLibraryStore: () => ({ setLibrary: vi.fn() }),
+  useLibraryStore: (select: (s: { setLibrary: () => void }) => unknown) =>
+    select({ setLibrary: vi.fn() }),
 }));
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (key: string, options?: Record<string, string | number>) => {
@@ -77,7 +78,7 @@ describe('BackupWindow screen wake lock (#6291)', () => {
     });
     expect(lastWakeLockRequest()).toBe(false);
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Backup Library' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Create Backup' }));
     await waitFor(() => expect(lastWakeLockRequest()).toBe(true));
     expect(mocks.useScreenWakeLock).toHaveBeenLastCalledWith(
       true,
@@ -101,7 +102,7 @@ describe('BackupWindow screen wake lock (#6291)', () => {
       setBackupDialogVisible(true);
     });
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Restore Library' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore from Backup' }));
     await waitFor(() => expect(lastWakeLockRequest()).toBe(true));
 
     await act(async () => {

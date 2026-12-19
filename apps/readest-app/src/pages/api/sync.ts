@@ -6,7 +6,7 @@ import { createSupabaseClient } from '@/utils/supabase';
 import { BookConfig, BookDataRecord } from '@/types/book';
 import { transformBookConfigToDB } from '@/utils/transform';
 import { transformBookNoteToDB } from '@/utils/transform';
-import { transformBookToDB } from '@/utils/transform';
+import { sanitizeString, transformBookToDB } from '@/utils/transform';
 import { runMiddleware, corsAllMethods } from '@/utils/cors';
 import {
   SyncData,
@@ -17,6 +17,7 @@ import {
   StatPageRecord,
 } from '@/libs/sync';
 import { validateUserAndToken } from '@/utils/access';
+import { chargeSyncPull, throttleSync } from '@/libs/syncThrottle';
 import { DBBook, DBBookConfig, DBBookNote } from '@/types/records';
 import {
   getStatsArchiveEnv,
@@ -123,12 +124,17 @@ export function resolvePageCountMerge(
  * after clients shipped: older apps and the KOReader plugin never send them,
  * and a bulk upsert writes every column any row in the batch names, as NULL
  * for a row without it. An explicit null still clears one. New text means the
- * range moved, so the anchor of the old range goes with it.
+ * range moved, so the anchor of the old range goes with it. KOReader sends a
+ * PDF note with neither cfi nor xpointer, only its page and text; with an
+ * xpointer, the apps find the cfi again from that.
  */
 export function keepOmittedNoteColumns(client: DBBookNote, server: DBBookNote): DBBookNote {
-  const keptAnchor = client.text === server.text ? server.crosspoint : null;
+  const sameText = client.text === server.text;
+  const keptAnchor = sameText ? server.crosspoint : null;
+  const keptCfi = sameText && !client.xpointer0 ? server.cfi : undefined;
   return {
     ...client,
+    cfi: client.cfi === undefined ? keptCfi : client.cfi,
     global: client.global === undefined ? server.global : client.global,
     ink: client.ink === undefined ? server.ink : client.ink,
     crosspoint: client.crosspoint === undefined ? keptAnchor : client.crosspoint,
@@ -374,6 +380,8 @@ export async function GET(req: NextRequest) {
   if (!user || !token) {
     return NextResponse.json({ error: 'Not authenticated' }, { status: 403 });
   }
+  const throttled = await throttleSync(user.id, 'pull');
+  if (throttled) return throttled;
   const supabase = createSupabaseClient(token);
 
   const { searchParams } = new URL(req.url);
@@ -720,9 +728,73 @@ export async function GET(req: NextRequest) {
           doubles: [segmentsRead, Math.min(archived.length, pageRows.length), limit],
         });
       }
+      // A book's reading statistics are deleted (#7494) by setting deleted_at on
+      // its stat_books row: every event of that book read before then is gone.
+      // Its events are still returned, so pages and cursors stay as they were,
+      // but flagged with deleted_at (and deleted_at_ms for the koplugin, whose
+      // JSON decoder turns null into a truthy function) for clients to skip.
+      // This covers archived rows and rows a device pushed after the deletion.
+      const statBooks = new Map(
+        ((sb.data ?? []) as unknown as StatBookRecord[]).map((b) => [b.book_hash, b]),
+      );
+      if (pageRows.length > 0) {
+        // Only two kinds of deletion matter here: those of the books on this
+        // page (to flag their events), and those changed after the cursor (to
+        // return). The book list is split so each request line stays well
+        // under the 8 KB a proxy accepts (Kong in the self-hosted stack): a
+        // quoted 32-character hash is about 41 bytes once URL-encoded. Only the
+        // first request also asks for the changed ones.
+        const quote = (h: string) => `"${h.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+        const pageHashes = [...new Set(pageRows.map((r) => r.book_hash))];
+        const HASH_CHUNK = 100;
+        const filters: string[] = [];
+        for (let i = 0; i < pageHashes.length; i += HASH_CHUNK) {
+          const chunk = pageHashes.slice(i, i + HASH_CHUNK).map(quote);
+          filters.push(`book_hash.in.(${chunk.join(',')})`);
+        }
+        filters[0] = `${filters[0]},updated_at.gt.${sinceIso}`;
+        const deletions: StatBookRecord[] = [];
+        for (const filter of filters) {
+          for (let offset = 0; ; offset += PAGE) {
+            const { data, error: delErr } = await supabase
+              .from('stat_books')
+              .select('*')
+              .eq('user_id', user.id)
+              .not('deleted_at', 'is', null)
+              .or(filter)
+              .order('book_hash', { ascending: true })
+              .range(offset, offset + PAGE - 1);
+            if (delErr)
+              return NextResponse.json(
+                { error: `stat_books: ${delErr.message || 'Unknown error'}` },
+                { status: 500 },
+              );
+            const rows = (data ?? []) as StatBookRecord[];
+            deletions.push(...rows);
+            if (rows.length < PAGE) break;
+          }
+        }
+        const deletedAt = new Map<string, number>();
+        for (const d of deletions) {
+          if (d.deleted_at) deletedAt.set(d.book_hash, ms(d.deleted_at));
+          // A deletion committed after stat_books was read above is returned
+          // too: the cursor moves on the pages alone and can pass it.
+          if (ms(d.updated_at) > since.getTime()) statBooks.set(d.book_hash, d);
+        }
+        if (deletedAt.size > 0) {
+          pageRows = pageRows.map((r) => {
+            const at = deletedAt.get(r.book_hash);
+            return at && r.start_time * 1000 < at
+              ? { ...r, deleted_at: new Date(at).toISOString(), deleted_at_ms: at }
+              : r;
+          });
+        }
+      }
       (
         results as unknown as { statBooks: StatBookRecord[]; statPages: StatPageRecord[] }
-      ).statBooks = withMs((sb.data ?? []) as unknown as StatBookRecord[]);
+      ).statBooks = withMs([...statBooks.values()]).map((b) =>
+        b.deleted_at ? { ...b, deleted_at_ms: ms(b.deleted_at) } : b,
+      );
       (
         results as unknown as { statBooks: StatBookRecord[]; statPages: StatPageRecord[] }
       ).statPages = withMs(pageRows as unknown as StatPageRecord[]);
@@ -737,7 +809,13 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: errorMsg }, { status: 500 });
     }
 
-    const response = NextResponse.json(results, { status: 200 });
+    // Encoded once: the budget counts the bytes sent, not UTF-16 code units.
+    const body = new TextEncoder().encode(JSON.stringify(results));
+    await chargeSyncPull(user.id, body.byteLength);
+    const response = new NextResponse(body, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
     response.headers.set('Cache-Control', 'no-store');
     response.headers.set('Pragma', 'no-cache');
     response.headers.delete('ETag');
@@ -754,6 +832,8 @@ export async function POST(req: NextRequest) {
   if (!user || !token) {
     return NextResponse.json({ error: 'Not authenticated' }, { status: 403 });
   }
+  const throttled = await throttleSync(user.id, 'other');
+  if (throttled) return throttled;
   const supabase = createSupabaseClient(token);
   const body = await req.json();
   const { books = [], configs = [], notes = [], statBooks = [], statPages = [] } = body as SyncData;
@@ -860,7 +940,13 @@ export async function POST(req: NextRequest) {
             (dbRec as DBBookConfig).tts_packs;
           // A pack-only seed must not outrank the reader's saved position.
           // Keep it just above epoch so the initial since=0 pull includes it.
-          dbRec.updated_at = new Date(packOnly ? 1 : Date.now()).toISOString();
+          // A book row keeps the device's stamp (never later than now): the
+          // device merges this reply over its copy by updated_at, and a
+          // server stamp outranked an upload that finished during the push.
+          // Book pulls key on synced_at, so peers still get the row.
+          const now = Date.now();
+          const stamp = table === 'books' ? Math.min(ms(dbRec.updated_at) || now, now) : now;
+          dbRec.updated_at = new Date(packOnly ? 1 : stamp).toISOString();
           toInsert.push(dbRec);
         } else {
           const clientUpdatedAt = dbRec.updated_at ? new Date(dbRec.updated_at).getTime() : 0;
@@ -986,7 +1072,13 @@ export async function POST(req: NextRequest) {
               dbRec as DBBookConfig,
               serverData as Pick<DBBookConfig, 'tts_packs'>,
             );
-            if (clientIsNewer) {
+            // An open reader sends the rows it knows: the last one it saw and
+            // its own pushes since. Any other row came from another device, so
+            // it stays even when this page turn is newer; the reader follows it
+            // or pushes again (#8129).
+            const known = (original as unknown as { baseUpdatedAts?: number[] }).baseUpdatedAts;
+            const staleBase = Array.isArray(known) && !known.includes(serverUpdatedAt);
+            if (clientIsNewer && !staleBase) {
               if (ttsPacks.value) (dbRec as DBBookConfig).tts_packs = ttsPacks.value;
               toUpdate.push(
                 keepOmittedConfigColumns(
@@ -1127,18 +1219,29 @@ export async function POST(req: NextRequest) {
     }
 
     if (statBooks.length > 0) {
-      const rows = statBooks.map((b: StatBookRecord) => ({
+      // A row carrying deleted_at deletes the book's statistics (#7494), stamped
+      // with the server's time. Every other row leaves deleted_at out of the
+      // upsert, so a device that hasn't pulled the deletion can't undo it.
+      const now = new Date().toISOString();
+      const toRow = (b: StatBookRecord) => ({
         user_id: user.id,
         book_hash: b.book_hash,
-        title: b.title,
-        authors: b.authors,
-        updated_at: new Date().toISOString(),
-        deleted_at: b.deleted_at ?? null,
-      }));
-      const { error } = await supabase
-        .from('stat_books')
-        .upsert(rows, { onConflict: 'user_id,book_hash' });
-      if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+        // KOReader's statistics database can hold a NUL in a title (#8095).
+        title: sanitizeString(b.title),
+        authors: sanitizeString(b.authors),
+        updated_at: now,
+      });
+      const live = statBooks.filter((b) => !b.deleted_at).map(toRow);
+      const deleted = statBooks
+        .filter((b) => b.deleted_at)
+        .map((b) => ({ ...toRow(b), deleted_at: now }));
+      for (const rows of [live, deleted]) {
+        if (rows.length === 0) continue;
+        const { error } = await supabase
+          .from('stat_books')
+          .upsert(rows, { onConflict: 'user_id,book_hash' });
+        if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+      }
     }
 
     if (statPages.length > 0) {
@@ -1177,6 +1280,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: errorMessage }, { status: 500 });
   }
 }
+
+// Next's default body limit (1mb) rejected the single-request books push of
+// clients before #7814 for a library of ~800+ changed books. The body is parsed
+// before auth at about 4x its size in heap, so the limit stays bounded: 8mb
+// takes ~7000 books in one push.
+export const config = {
+  api: { bodyParser: { sizeLimit: '8mb' } },
+};
 
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (!req.url) {

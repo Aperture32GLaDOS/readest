@@ -7,13 +7,14 @@ import {
   getDirection,
   getPageProgressionRTL,
 } from '@/libs/document';
-import { BOOK_IDS_SEPARATOR } from '@/services/constants';
+import { BOOK_IDS_SEPARATOR, MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL } from '@/services/constants';
 import { BookConfig, PageInfo, ViewSettings } from '@/types/book';
 import { FoliateView, wrappedFoliateView } from '@/types/view';
 import { Insets } from '@/types/misc';
 import { useEnv } from '@/context/EnvContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useReaderStore } from '@/store/readerStore';
+import { getBookProgress, setPagePreview } from '@/store/readerProgressStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useCustomFontStore } from '@/store/customFontStore';
@@ -26,6 +27,7 @@ import { captureImageRenderStyle, type ImageRenderStyle } from '../utils/imageRe
 import BrightnessOverlay from './BrightnessOverlay';
 import { usePagination, viewPagination } from '../hooks/usePagination';
 import { useFoliateEvents } from '../hooks/useFoliateEvents';
+import { useFormFields } from '../hooks/useFormFields';
 import { useProgressSync } from '../hooks/useProgressSync';
 import { useABSProgressSync } from '../hooks/useABSProgressSync';
 import { useProgressAutoSave } from '../hooks/useProgressAutoSave';
@@ -33,6 +35,7 @@ import {
   CHUNKED_SECTION_THRESHOLD,
   clearChapterScreens,
   getMeasuredChapterScreens,
+  growChapterScreens,
   harvestLoadedChapterScreens,
   recordChapterScreens,
   snapshotChapterScreens,
@@ -61,14 +64,19 @@ import {
   getPDFPageColors,
   getStyles,
   getThemeCode,
+  ignoreTableCellPercentInsets,
   keepTextAlignment,
   transformStylesheet,
 } from '@/utils/style';
 import { applyScrollableStyle, applyTableTouchScroll } from '@/utils/scrollable';
+import { bindInlineEventHandlers } from '@/utils/inlineEventHandlers';
 import { classifyAndTagStandaloneDiagrams } from '@/utils/imageClassifier';
 import { mountAdditionalFonts, mountCustomFont } from '@/styles/fonts';
+import { mountDarkMonochromeFilter, mountWhiteTransparencyFilter } from '@/utils/imageBackground';
 import { layoutWarichu, relayoutWarichu } from '@/utils/warichu';
 import { refreshSectionGlosses, whenSelectionClears } from '@/app/reader/utils/wordlensSection';
+import { keepScrolledPosition } from '@/app/reader/utils/keepScrolledPosition';
+import { getFixedLayoutDocs } from '@/app/reader/utils/fixedLayoutDocs';
 import { useVocabularyStore } from '@/store/vocabularyStore';
 import { vocabularyLang } from '@/services/vocabulary/entry';
 import { initVocabularySync } from '@/services/vocabulary/vocabularySync';
@@ -85,6 +93,7 @@ import {
   handleClick,
   handleClickCapture,
   handleWheel,
+  preventBrowserZoom,
   handleTouchStart,
   handleTouchMove,
   handleTouchEnd,
@@ -183,6 +192,13 @@ const PositionFollowers: React.FC<{
   );
 };
 
+// Foliate rounds a location down, so the book's last page reads total / total.
+const pageInfoAt = ({ current, next, total }: PageInfo, atEnd: boolean): PageInfo => ({
+  current: atEnd && total > 0 ? total - 1 : current,
+  next,
+  total,
+});
+
 const FoliateViewer: React.FC<{
   bookKey: string;
   bookDoc: BookDoc;
@@ -210,13 +226,12 @@ const FoliateViewer: React.FC<{
   const getViewSettings = useReaderStore((s) => s.getViewSettings);
   const setViewSettings = useReaderStore((s) => s.setViewSettings);
   const getParallels = useParallelViewStore((s) => s.getParallels);
+  const getSectionOffset = useParallelViewStore((s) => s.getSectionOffset);
   const getBookData = useBookDataStore((s) => s.getBookData);
   const getConfig = useBookDataStore((s) => s.getConfig);
   const setConfig = useBookDataStore((s) => s.setConfig);
   const { applyBackgroundTexture } = useBackgroundTexture();
   const { applyEinkMode } = useEinkMode();
-  const { registerBrightnessListeners, overlayVisible, overlayLevel } =
-    useBrightnessGesture(bookKey);
   const bookData = getBookData(bookKey);
   const viewState = getViewState(bookKey);
   const viewSettings = getViewSettings(bookKey);
@@ -242,6 +257,11 @@ const FoliateViewer: React.FC<{
   const autoScroll = useAutoScroll(bookKey, viewRef, wipeCommitRef);
   const { registerSpeedListeners, overlayVisible: speedOverlayVisible } =
     useAutoScrollSpeedGesture(autoScroll);
+  // The page copy of an Auto Scroll wipe takes the page's touches while up.
+  const { registerBrightnessListeners, overlayVisible, overlayLevel } = useBrightnessGesture(
+    bookKey,
+    autoScroll.wipeCopyRef,
+  );
 
   // The book document outlives this view: bookDataStore keeps it for the next
   // open, so listeners left on its transformTarget would keep the closed view,
@@ -312,6 +332,70 @@ const FoliateViewer: React.FC<{
     relocateRafRef.current = null;
     cancelAnimationFrame(id);
   }, []);
+  const sampleChapterScreens = useCallback(
+    (sampledSpine: number | undefined) => {
+      // Sample the section's measured spread count as it becomes primary: the
+      // session map calibrates the book-level page pair (chapterScreens.ts).
+      // Chunked sections report chunk-local counts, so they stay byte-estimated.
+      // getBookData is re-read here, not captured: this callback is memoized
+      // without bookData, and the book document loads after the first render.
+      const spineChanged = sampledSpine != null && sampledSpine !== lastSampledSpineRef.current;
+      if (spineChanged) {
+        lastSampledSpineRef.current = sampledSpine;
+        const sectionSize = getBookData(bookKey)?.bookDoc?.sections?.[sampledSpine]?.size;
+        if (
+          (sectionSize ?? 0) <= CHUNKED_SECTION_THRESHOLD &&
+          !getMeasuredChapterScreens(bookKey)?.has(sampledSpine)
+        ) {
+          const measuredPages = viewRef.current?.renderer?.pages;
+          if (measuredPages && measuredPages > 0) {
+            recordChapterScreens(bookKey, sampledSpine, measuredPages);
+          }
+        }
+      }
+      // Harvest every loaded section's measured count (primary, preloaded
+      // neighbors, rendered chunks): with readest/foliate-js#133 the whole
+      // preloaded window is exact, not just the current chapter. No-op on
+      // foliate builds without the exposed contentPages. contentPages counts
+      // columns; the paginator exposes its real column count as a public
+      // property, so convert per section to spreads with ceil for the partial
+      // final screen. Deriving the ratio from renderer.pages instead would be
+      // wrong — that getter rounds, so e.g. 3 columns / 2 per screen reads 1.5.
+      const loadedContents = viewRef.current?.renderer?.getContents?.();
+      const columnCount = viewRef.current?.renderer?.columnCount ?? 0;
+      if (loadedContents?.length && columnCount > 0) {
+        // Chunked sections stay out of the harvest: getContents() lists one
+        // entry per rendered chunk, so a spine sum is only a partial count that
+        // grows as later chunks render - freezing it as the chapter's measured
+        // weight would understate it. They keep the byte estimate (the primary
+        // item above still contributes its column ratio even when chunked).
+        const sectionSizes = getBookData(bookKey)?.bookDoc?.sections;
+        harvestLoadedChapterScreens(
+          bookKey,
+          loadedContents
+            .filter(
+              (c) =>
+                (c.index == null ? 0 : (sectionSizes?.[c.index]?.size ?? 0)) <=
+                CHUNKED_SECTION_THRESHOLD,
+            )
+            .map((c) => ({
+              index: c.index,
+              contentPages: Math.ceil((c.contentPages ?? 0) / columnCount),
+            })),
+        );
+      }
+      if (spineChanged) {
+        // Freeze the readout weights at chapter entry: the snapshot adopts this
+        // chapter's fresh measurement plus everything harvested since the last
+        // entry, so estimate corrections land at chapter boundaries - never
+        // mid-chapter, where they would break the one-page-per-turn cadence.
+        snapshotChapterScreens(bookKey);
+      }
+      const page = viewRef.current?.renderer?.page;
+      if (sampledSpine != null && page != null) growChapterScreens(bookKey, sampledSpine, page);
+    },
+    [bookKey],
+  );
   const { isWipeAhead } = autoScroll;
   const commitRelocate = useCallback(() => {
     cancelRelocateScheduled();
@@ -323,10 +407,7 @@ const FoliateViewer: React.FC<{
     pendingRelocateRef.current = null;
     if (!event) return;
     const detail = event.detail;
-    const atEnd = viewRef.current?.renderer.atEnd || false;
-    const { current, next, total } = detail.location as PageInfo;
-    const currentPage = atEnd && total > 0 ? total - 1 : current;
-    const pageInfo = { current: currentPage, next, total };
+    const pageInfo = pageInfoAt(detail.location, viewRef.current?.renderer.atEnd || false);
     setProgress(
       bookKey,
       detail.cfi,
@@ -346,65 +427,8 @@ const FoliateViewer: React.FC<{
     // Stable page numbers (the default) keep the byte-grid pair and need no
     // measurements; only the screen-counted readout samples chapters.
     if (getViewSettings(bookKey)?.stablePageNumbers !== false) return;
-    // Sample the section's measured spread count as it becomes primary: the
-    // session map calibrates the book-level page pair (chapterScreens.ts).
-    // Chunked sections report chunk-local counts, so they stay byte-estimated.
-    // getBookData is re-read here, not captured: this callback is memoized
-    // without bookData, and the book document loads after the first render.
-    const sampledSpine = detail.section?.current;
-    const spineChanged = sampledSpine != null && sampledSpine !== lastSampledSpineRef.current;
-    if (spineChanged) {
-      lastSampledSpineRef.current = sampledSpine;
-      const sectionSize = getBookData(bookKey)?.bookDoc?.sections?.[sampledSpine]?.size;
-      if (
-        (sectionSize ?? 0) <= CHUNKED_SECTION_THRESHOLD &&
-        !getMeasuredChapterScreens(bookKey)?.has(sampledSpine)
-      ) {
-        const measuredPages = viewRef.current?.renderer?.pages;
-        if (measuredPages && measuredPages > 0) {
-          recordChapterScreens(bookKey, sampledSpine, measuredPages);
-        }
-      }
-    }
-    // Harvest every loaded section's measured count (primary, preloaded
-    // neighbors, rendered chunks): with readest/foliate-js#133 the whole
-    // preloaded window is exact, not just the current chapter. No-op on
-    // foliate builds without the exposed contentPages. contentPages counts
-    // columns; the paginator exposes its real column count as a public
-    // property, so convert per section to spreads with ceil for the partial
-    // final screen. Deriving the ratio from renderer.pages instead would be
-    // wrong — that getter rounds, so e.g. 3 columns / 2 per screen reads 1.5.
-    const loadedContents = viewRef.current?.renderer?.getContents?.();
-    const columnCount = viewRef.current?.renderer?.columnCount ?? 0;
-    if (loadedContents?.length && columnCount > 0) {
-      // Chunked sections stay out of the harvest: getContents() lists one
-      // entry per rendered chunk, so a spine sum is only a partial count that
-      // grows as later chunks render - freezing it as the chapter's measured
-      // weight would understate it. They keep the byte estimate (the primary
-      // item above still contributes its column ratio even when chunked).
-      const sectionSizes = getBookData(bookKey)?.bookDoc?.sections;
-      harvestLoadedChapterScreens(
-        bookKey,
-        loadedContents
-          .filter(
-            (c) =>
-              (c.index == null ? 0 : (sectionSizes?.[c.index]?.size ?? 0)) <=
-              CHUNKED_SECTION_THRESHOLD,
-          )
-          .map((c) => ({
-            index: c.index,
-            contentPages: Math.ceil((c.contentPages ?? 0) / columnCount),
-          })),
-      );
-    }
-    if (spineChanged) {
-      // Freeze the readout weights at chapter entry: the snapshot adopts this
-      // chapter's fresh measurement plus everything harvested since the last
-      // entry, so estimate corrections land at chapter boundaries - never
-      // mid-chapter, where they would break the one-page-per-turn cadence.
-      snapshotChapterScreens(bookKey);
-    }
-  }, [bookKey, setProgress, cancelRelocateScheduled, isWipeAhead]);
+    sampleChapterScreens(detail.section?.current);
+  }, [bookKey, setProgress, cancelRelocateScheduled, isWipeAhead, sampleChapterScreens]);
 
   const progressRelocateHandler = (event: Event) => {
     // Foliate can emit a late relocation after close() clears its progress
@@ -429,6 +453,39 @@ const FoliateViewer: React.FC<{
     // A CarPlay-only WebView can report "visible" without a phone scene
     // driving animation frames. TTS still needs its reading position.
     relocateTimeoutRef.current = setTimeout(commitRelocate, 100);
+  };
+
+  // A native page turn paints the next or previous page under its cover to
+  // capture it, header and footer included (#8068). Foliate names that page,
+  // then null once the reading position is back on screen.
+  const pagePreviewHandler = (event: Event) => {
+    const detail = (event as CustomEvent).detail;
+    const progress = getBookProgress(bookKey);
+    if (!detail?.location || !progress) {
+      setPagePreview(bookKey, null);
+      return;
+    }
+    const pageinfo = pageInfoAt(detail.location, detail.atEnd);
+    // What setProgress would store for a relocation to that page.
+    setPagePreview(bookKey, {
+      progress: {
+        ...progress,
+        location: detail.cfi,
+        sectionHref: detail.tocItem?.href,
+        sectionLabel: detail.tocItem?.label,
+        pageItem: detail.pageItem,
+        section: detail.section,
+        pageinfo,
+        timeinfo: detail.time,
+        fraction: detail.fraction,
+        index: detail.section.current,
+        range: detail.range,
+        page: pageinfo.current + 1,
+      },
+      page: detail.page,
+      pages: detail.pages,
+      atEnd: detail.atEnd,
+    });
   };
 
   useEffect(() => {
@@ -479,9 +536,25 @@ const FoliateViewer: React.FC<{
   const settingsFingerprint = viewSettings
     ? JSON.stringify(viewSettings) + '|' + JSON.stringify(getLoadedFonts())
     : '';
+  const stablePageNumbers = viewSettings?.stablePageNumbers;
   useEffect(() => {
     invalidateChapterScreens();
-  }, [bookKey, invalidateChapterScreens, settingsFingerprint]);
+    // With Stable Page Numbers off the readouts and jumps read these counts.
+    // A setting that lays nothing out again (turning this one off, too) has
+    // no relocate to measure them, so measure what is loaded now, or the
+    // readouts keep the old numbers until the next page turn (#7445). The
+    // entry marker stays dropped: a setting that does lay the book out again
+    // relocates in this chapter afterwards and re-takes the snapshot.
+    if (stablePageNumbers !== false) return;
+    sampleChapterScreens(viewRef.current?.renderer?.primaryIndex);
+    lastSampledSpineRef.current = null;
+  }, [
+    bookKey,
+    invalidateChapterScreens,
+    settingsFingerprint,
+    stablePageNumbers,
+    sampleChapterScreens,
+  ]);
 
   // Same for container resizes (window, sidebar, orientation): the paginator
   // re-renders on resize, invalidating every measured count. The view element
@@ -503,7 +576,10 @@ const FoliateViewer: React.FC<{
           invalidateChapterScreens();
           if (entry && !getBookData(bookKey)?.isFixedLayout) {
             const { width, height } = entry.contentRect;
-            for (const { doc } of el.renderer.getContents()) applyViewportUnits(doc, width, height);
+            for (const { doc } of el.renderer.getContents()) {
+              const vertical = !!doc.body && getDirection(doc).vertical;
+              applyViewportUnits(doc, width, height, vertical);
+            }
           }
           if (isLandscapeBox(el) === landscape) return;
           landscape = !landscape;
@@ -562,6 +638,7 @@ const FoliateViewer: React.FC<{
                 'punctuation',
                 'footnote',
                 'whitespace',
+                'blankLines',
                 'language',
                 'sanitizer',
                 'simplecc',
@@ -616,8 +693,10 @@ const FoliateViewer: React.FC<{
         writingDir?.vertical || viewSettings.writingMode.includes('vertical') || false;
       // Fixed-layout books carry no writing mode; their direction may come
       // from the document itself (PDF ViewerPreferences /Direction /R2L). The
-      // UI language is the last resort, for a book that says nothing at all.
-      const documentRtl = writingDir?.rtl || getDirFromUILanguage() === 'rtl' || false;
+      // UI language is the last resort, for a book that says nothing at all:
+      // a book that names its language (an English book) is not paged RTL.
+      const uiRtl = !bookDoc.metadata?.language?.length && getDirFromUILanguage() === 'rtl';
+      const documentRtl = writingDir?.rtl || uiRtl;
       const newRtl = getPageProgressionRTL(viewSettings.writingMode, bookDoc.dir, documentRtl);
       // Continuous scrolling keeps the neighbouring sections mounted, and they
       // finish loading *after* the one being read. A horizontal front matter
@@ -640,7 +719,7 @@ const FoliateViewer: React.FC<{
 
       if (!bookData?.isFixedLayout) {
         const view = viewRef.current;
-        if (view) applyViewportUnits(detail.doc, view.clientWidth, view.clientHeight);
+        if (view) applyViewportUnits(detail.doc, view.clientWidth, view.clientHeight, newVertical);
         mountAdditionalFonts(detail.doc, isCJKLang(bookData.book?.primaryLanguage));
       }
 
@@ -652,10 +731,14 @@ const FoliateViewer: React.FC<{
         const pageSettings = getPageViewSettings(viewSettings);
         applyFixedlayoutStyles(detail.doc, pageSettings, undefined, bookData.book?.format);
         if (bookData.book?.format === 'PDF' && renderer) {
-          renderer.pageColors = getPDFPageColors(pageSettings, getThemeCode());
+          // foliate-js fixed-layout reads `this.#pageColors.background` directly
+          // when re-rendering; pass `{}` rather than `undefined` to clear (#8137).
+          renderer.pageColors = getPDFPageColors(pageSettings, getThemeCode()) ?? {};
         }
       }
 
+      mountWhiteTransparencyFilter(detail.doc);
+      mountDarkMonochromeFilter(detail.doc, getThemeCode().fg);
       applyImageStyle(detail.doc, useThemeStore.getState().isDarkMode, bookData?.isFixedLayout);
       applyScrollableStyle(detail.doc);
       applyTableTouchScroll(detail.doc);
@@ -665,6 +748,7 @@ const FoliateViewer: React.FC<{
       applyScrollModeClass(detail.doc, viewSettings.scrolled || false);
       applyEinkModeAttribute(detail.doc, viewSettings.isEink || false);
       if (viewRef.current) applyOrientationMedia(detail.doc, isLandscapeBox(viewRef.current));
+      if (!bookData?.isFixedLayout) ignoreTableCellPercentInsets(detail.doc);
       applyScrollbarStyle(document, viewSettings.hideScrollbar || false);
       keepTextAlignment(detail.doc);
       handleA11yNavigation(viewRef.current, detail.doc, {
@@ -681,7 +765,7 @@ const FoliateViewer: React.FC<{
         if (section?.loadHref) observeDynamicResources(detail.doc, section.loadHref);
       }
 
-      // Inline scripts in tauri platforms are not executed by default
+      // Inline scripts and event handlers in tauri platforms are not executed by default
       if (viewSettings.allowScript && isTauriAppPlatform()) {
         evalInlineScripts(detail.doc);
       }
@@ -742,6 +826,9 @@ const FoliateViewer: React.FC<{
           ),
         );
         detail.doc.addEventListener('wheel', handleWheel.bind(null, bookKey));
+        if (bookData?.isFixedLayout) {
+          detail.doc.addEventListener('wheel', preventBrowserZoom, { passive: false });
+        }
         detail.doc.addEventListener('touchstart', handleTouchStart.bind(null, bookKey));
         detail.doc.addEventListener('touchmove', handleTouchMove.bind(null, bookKey), {
           passive: false,
@@ -770,6 +857,7 @@ const FoliateViewer: React.FC<{
           console.error(`Error executing iframe script ${index + 1}:`, error);
         }
       });
+      bindInlineEventHandlers(doc);
     }
   };
 
@@ -808,6 +896,11 @@ const FoliateViewer: React.FC<{
       allowDownload,
       vocabulary: useVocabularyStore.getState().getLearningAndMastered(vocabularyLang(bookLang)),
       onGlossesChanged: () => eventDispatcher.dispatch('wordlens-glosses-changed', { bookKey }),
+      keepPosition: (doc: Document, change: () => void) => {
+        const renderer = viewRef.current?.renderer;
+        if (renderer) keepScrolledPosition(renderer, doc, change);
+        else change();
+      },
       onProgress: () => {
         if (wordLensToastShownRef.current) return;
         wordLensToastShownRef.current = true;
@@ -885,7 +978,8 @@ const FoliateViewer: React.FC<{
         if (key !== bookKey) {
           const target = getView(key)?.renderer;
           if (target) {
-            target.goTo?.({ index: detail.index, anchor: detail.fraction });
+            const index = detail.index + getSectionOffset(bookKey, key);
+            target.goTo?.({ index, anchor: detail.fraction });
           }
         }
       });
@@ -1015,10 +1109,13 @@ const FoliateViewer: React.FC<{
 
   useCapturedTurn(bookKey, viewRef);
 
+  useFormFields(bookKey, viewRef.current);
+
   useFoliateEvents(viewRef.current, {
     onLoad: docLoadHandler,
     onStabilized: stabilizedHandler,
     onRelocate: progressRelocateHandler,
+    onPreview: pagePreviewHandler,
     onRendererRelocate: docRelocateHandler,
     onNavigateStart: navigateStartHandler,
     onNavigateEnd: navigateEndHandler,
@@ -1067,7 +1164,7 @@ const FoliateViewer: React.FC<{
           isScript: boolean;
           type: string;
           href: string;
-          url?: string;
+          url?: Promise<string | undefined>;
           allow?: boolean;
         }>;
         if (detail.isScript) {
@@ -1075,18 +1172,20 @@ const FoliateViewer: React.FC<{
         }
         if (isFontType(detail.type) && detail.href?.startsWith('fonts/')) {
           const fontFileName = detail.href.split('/').pop()?.toLowerCase();
-          getAvailableFonts().forEach(async (font) => {
-            const customFontFileName = font.path.split('/').pop()?.toLowerCase();
-            if (fontFileName && fontFileName === customFontFileName) {
-              if (!font.loaded) {
-                const loadedFont = await loadFont(envConfig, font.id);
-                font.blobUrl = loadedFont?.blobUrl;
-              }
-              if (font.blobUrl) {
-                detail.url = font.blobUrl;
-              }
-            }
-          });
+          // A cloud-only font has no file on disk yet; prefer one already loaded.
+          const fonts = getAvailableFonts().filter(
+            (font) =>
+              !font.unavailable && font.path.split('/').pop()?.toLowerCase() === fontFileName,
+          );
+          const font = fonts.find((font) => font.loaded) ?? fonts[0];
+          // foliate reads `detail.url` as soon as this handler returns, then
+          // returns it from its async loadItem, so it waits for the promise.
+          if (font) {
+            detail.url = loadFont(envConfig, font.id).then(
+              (font) => font.blobUrl,
+              () => undefined,
+            );
+          }
         }
       };
       const viewWidth = appService?.isMobile ? screen.width : window.innerWidth;
@@ -1142,8 +1241,51 @@ const FoliateViewer: React.FC<{
       const { maxColumnCount, maxInlineSize } = rendererLayout;
       if (bookDoc?.rendition?.layout === 'pre-paginated') {
         bookDoc.rendition.spread = rendererLayout.spreadMode;
+        // A manual zoom keeps its glyph size when the view changes size, so
+        // the zoom level, relative to the fit, changes instead (#8379). Save
+        // it with the view box it applies to once the view settles: a window
+        // drag resizes it every frame. Listening before the zoom is restored:
+        // a live layout holds it from the saved box at once.
+        let settling: ReturnType<typeof setTimeout> | undefined;
+        view.renderer.addEventListener('zoom-box', () => {
+          clearTimeout(settling);
+          settling = setTimeout(() => {
+            const { zoomBox, scaleFactor } = view.renderer;
+            if (!zoomBox || scaleFactor === undefined) return;
+            // Only the primary view keeps its box, as with panX.
+            if (getViewState(bookKey)?.isPrimary) setConfig(bookKey, { zoomBox });
+            // Zoom In, Zoom Out and pinches stop at the zoom limits, so a
+            // zoom held past one comes back to it.
+            const zoomLevel = Math.min(Math.max(scaleFactor, MIN_ZOOM_LEVEL), MAX_ZOOM_LEVEL);
+            if (zoomLevel !== scaleFactor) view.renderer.setAttribute('scale-factor', zoomLevel);
+            const settings = getViewSettings(bookKey);
+            // The renderer keeps a fraction: 110% reads back as 110.00000000000001.
+            if (!settings || Math.abs(settings.zoomLevel - zoomLevel) < 1e-6) return;
+            settings.zoomLevel = zoomLevel;
+            setViewSettings(bookKey, settings);
+          }, 200);
+        });
+        // Zoom beside the pages too, and over scrolled pages that take no input
+        // while they move.
+        view.addEventListener(
+          'wheel',
+          (event) => {
+            preventBrowserZoom(event);
+            if (event.ctrlKey) handleWheel(bookKey, event);
+          },
+          { passive: false },
+        );
+        // The edge swipes work over those pages too (#9042).
+        registerBrightnessListeners(view.renderer);
+        registerSpeedListeners(view.renderer);
         view.renderer.setAttribute('zoom', viewSettings.zoomMode);
         view.renderer.setAttribute('spread', rendererLayout.spreadMode);
+        // The saved zoom holds its glyph size from the box it was saved in.
+        // Handed over after the zoom mode and spread and right before the
+        // zoom level: a scrolled layout can already be live here (a margin
+        // update during the orientation lock turns it on), and each attribute
+        // re-lays it out.
+        if (config.zoomBox) view.renderer.zoomBox = config.zoomBox;
         view.renderer.setAttribute('scale-factor', viewSettings.zoomLevel);
         view.renderer.setAttribute('scroll-gap', getScrollGapAttr(viewSettings.webtoonMode));
         view.renderer.toggleAttribute('lock-pan-x', !!viewSettings.lockHorizontalPan);
@@ -1210,12 +1352,14 @@ const FoliateViewer: React.FC<{
     const showDoubleBorderHeader = showDoubleBorder && viewSettings.showHeader;
     const showDoubleBorderFooter = showDoubleBorder && viewSettings.showFooter;
     const showTopHeader = viewSettings.showHeader && !viewSettings.vertical;
+    const showRightHeader = viewSettings.showHeader && viewSettings.vertical;
     // The bottom band is reserved only while the footer displays something
     // there (and in scrolled mode only with Solid Footer on; otherwise the
     // info floats in pills) — see footerReservesBand. Otherwise the empty
     // reservation shows as a full-width blank bar that steals space from the
     // book text.
     const showBottomFooter = footerReservesBand(viewSettings) && !viewSettings.vertical;
+    const showLeftFooter = footerReservesBand(viewSettings) && viewSettings.vertical;
     const moreTopInset = showTopHeader ? Math.max(0, 16 - insets.top) : 0;
     // Only the persistent 'minimal' card reserves a band; the 'full' one
     // auto-hides with the toolbar and overlaps instead (#5310).
@@ -1225,15 +1369,26 @@ const FoliateViewer: React.FC<{
     const moreBottomInset = showBottomFooter
       ? Math.max(0, Math.max(miniPlayerClearance, 16) - insets.bottom)
       : Math.max(0, miniPlayerClearance);
-    const moreRightInset = showDoubleBorderHeader ? 32 : 0;
-    const moreLeftInset = showDoubleBorderFooter ? 32 : 0;
+    const baseRightInset = isIPhoneDuo ? viewInsets.right : insets.right;
+    const baseLeftInset = isIPhoneDuo ? viewInsets.left : insets.left;
+    const moreRightInset = showDoubleBorderHeader
+      ? 32
+      : showRightHeader
+        ? Math.max(0, 16 - baseRightInset)
+        : 0;
+    const moreLeftInset = showDoubleBorderFooter
+      ? 32
+      : showLeftFooter
+        ? Math.max(0, 16 - baseLeftInset)
+        : 0;
     // The drawing dock stays up for the whole drawing session, so the text
     // makes room for it instead of running underneath.
     const drawingDock = viewState?.drawingEnabled ? getDrawingDockClearance(gridInsets) : null;
-    // Vertical mode cannot scroll lines vertically out from under a top safe-area
-    // inset (Dynamic Island/notch). Preserve gridInsets.top while dividing out
-    // foliate-js's 1.5x vertical marginTop multiplier so effective padding-top is
-    // gridInsets.top + viewInsets.top * 1.5, leaving horizontal mode unchanged.
+    // Vertical mode cannot scroll lines vertically out from under top/bottom
+    // safe-area insets (Dynamic Island/notch, home indicator/rounded corners).
+    // Preserve gridInsets.top and gridInsets.bottom while dividing out
+    // foliate-js's 1.5x vertical margin multiplier so effective padding is
+    // gridInsets + viewInsets * 1.5, leaving horizontal mode unchanged.
     const topMargin = viewSettings.vertical
       ? gridInsets.top / 1.5 + viewInsets.top
       : (showTopHeader ? insets.top : viewInsets.top) + moreTopInset;
@@ -1242,12 +1397,16 @@ const FoliateViewer: React.FC<{
     // the paginator treats a horizontal margin as a gutter and puts only half
     // of it (a quarter in two-column mode) on the outer edge, which left text
     // under the side status strip (#6307). Elsewhere they stay in the margins.
-    const rightMargin = (isIPhoneDuo ? viewInsets.right : insets.right) + moreRightInset;
+    const rightMargin = baseRightInset + moreRightInset;
     const bottomMargin = Math.max(
-      (showBottomFooter ? insets.bottom : viewInsets.bottom) + moreBottomInset,
+      (viewSettings.vertical
+        ? gridInsets.bottom / 1.5 + viewInsets.bottom
+        : showBottomFooter
+          ? insets.bottom
+          : viewInsets.bottom) + moreBottomInset,
       drawingDock?.bottom ?? 0,
     );
-    const leftMargin = (isIPhoneDuo ? viewInsets.left : insets.left) + moreLeftInset;
+    const leftMargin = baseLeftInset + moreLeftInset;
     viewRef.current?.renderer.setAttribute('margin-top', `${topMargin}px`);
     viewRef.current?.renderer.setAttribute('margin-right', `${rightMargin}px`);
     viewRef.current?.renderer.setAttribute('margin-bottom', `${bottomMargin}px`);
@@ -1347,29 +1506,24 @@ const FoliateViewer: React.FC<{
     footnotePopupShown,
   ]);
 
-  // Android (#5427): useTextSelector keeps the system selection toolbar
-  // natively suppressed while reader text is selected. If the reader closes
-  // with a live selection, no selectionchange fires to lift the flag — reset
-  // it here so selection menus elsewhere in the app are not muted.
-  useEffect(() => {
-    if (!appService?.isAndroidApp) return;
-    return () => {
-      setSelectionSuppressed({ target: 'menu', suppressed: false }).catch(() => {});
-    };
-  }, [appService?.isAndroidApp]);
-
   useEffect(() => {
     if (viewRef.current && viewRef.current.renderer) {
       const renderer = viewRef.current.renderer;
       const viewSettings = getViewSettings(bookKey)!;
       const pageSettings = getPageViewSettings(viewSettings);
       viewRef.current.renderer.setStyles?.(getStyles(viewSettings, undefined, getLoadedFonts()));
-      const docs = viewRef.current.renderer.getContents();
-      docs.forEach(({ doc }) => {
-        if (bookDoc.rendition?.layout === 'pre-paginated') {
+      const isFixedLayout = bookDoc.rendition?.layout === 'pre-paginated';
+      const docs = isFixedLayout
+        ? getFixedLayoutDocs(renderer)
+        : renderer.getContents().map(({ doc }) => doc);
+      // A section still loading has no body yet; its load handler stamps it.
+      docs.forEach((doc) => {
+        if (!doc.body) return;
+        if (isFixedLayout) {
           applyFixedlayoutStyles(doc, pageSettings, undefined, bookData?.book?.format);
         }
         applyThemeModeClass(doc, isDarkMode);
+        mountDarkMonochromeFilter(doc, getThemeCode().fg);
         classifyAndTagStandaloneDiagrams(doc, isDarkMode, bookData?.isFixedLayout);
         applyScrollModeClass(doc, viewSettings.scrolled || false);
         applyEinkModeAttribute(doc, viewSettings.isEink || false);
@@ -1377,7 +1531,7 @@ const FoliateViewer: React.FC<{
       });
 
       if (bookData?.book?.format === 'PDF' && themeCode && renderer) {
-        renderer.pageColors = getPDFPageColors(pageSettings, themeCode);
+        renderer.pageColors = getPDFPageColors(pageSettings, themeCode) ?? {};
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1645,27 +1799,38 @@ const FoliateViewer: React.FC<{
         {...touchHandlers}
       />
       {autoscrollAnchor && <AutoscrollIndicator anchor={autoscrollAnchor} />}
+      {/* The copy of the page being read during a page wipe (revealPageWipe):
+          over the page, under its header, footer and the controls. Kept
+          after a session ends, until the turn back under the copy lands.
+          Hidden itself: the copy shows itself while it is up. Painted while
+          empty, the host covered the scrolled-mode overlay scrollbar, so
+          Chromium never saw the pointer over it and a paused thumb drag was
+          lost (#7796). */}
+      <div
+        ref={autoScroll.wipeCopyRef}
+        className='pointer-events-none invisible absolute inset-0'
+      />
       {autoScroll.active && autoScroll.wipe && (
-        // The edge of a page wipe, moved by useAutoScroll every frame: the next
-        // page is pulled down over the page being read like a blind, and its
-        // edge casts a short shadow onto it, with a lit rim on dark themes.
-        // E-ink gets a plain 1px line (the global rule drops `shadow-`). The
-        // full-cell layer keeps the edge above the page snapshot.
-        <div
-          aria-hidden
-          data-page-wipe-above=''
-          className='pointer-events-none absolute inset-0 z-10 overflow-hidden'
-        >
-          <div
-            ref={autoScroll.wipeLineRef}
-            className={clsx(
-              'absolute left-0 top-0 h-2',
-              'not-eink:bg-linear-to-b theme-dark:from-black/55 from-black/30 to-transparent',
-              'theme-dark:shadow-[inset_0_1px_0_rgb(255_255_255/0.4)]',
-              'eink:border-base-content eink:border-t',
-            )}
-          />
-        </div>
+        <>
+          {/* The edge of a page wipe, moved by useAutoScroll every frame: the
+              next page is pulled over the page being read like a blind, down
+              horizontal lines and across vertical ones in reading order, and
+              its edge casts a short shadow onto that page, with a lit rim on
+              dark themes. E-ink gets a plain 1px line (the global rule drops
+              `shadow-`). */}
+          <div aria-hidden className='pointer-events-none absolute inset-0 z-10 overflow-hidden'>
+            <div
+              ref={autoScroll.wipeLineRef}
+              className={clsx(
+                'absolute left-0 top-0',
+                'theme-dark:from-black/55 eink:border-base-content from-black/30 to-transparent',
+                'data-[axis=h]:not-eink:bg-linear-to-b data-[axis=h]:theme-dark:shadow-[inset_0_1px_0_rgb(255_255_255/0.4)] data-[axis=h]:eink:border-t data-[axis=h]:h-2',
+                'data-[axis=rtl]:not-eink:bg-linear-to-l data-[axis=rtl]:theme-dark:shadow-[inset_-1px_0_0_rgb(255_255_255/0.4)] data-[axis=rtl]:eink:border-r data-[axis=rtl]:w-2 data-[axis=rtl]:-translate-x-full',
+                'data-[axis=ltr]:not-eink:bg-linear-to-r data-[axis=ltr]:theme-dark:shadow-[inset_1px_0_0_rgb(255_255_255/0.4)] data-[axis=ltr]:eink:border-l data-[axis=ltr]:w-2',
+              )}
+            />
+          </div>
+        </>
       )}
       {autoScroll.active && (
         <AutoScrollControl

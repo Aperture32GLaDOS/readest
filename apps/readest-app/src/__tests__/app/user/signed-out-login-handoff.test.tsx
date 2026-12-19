@@ -11,11 +11,11 @@ const mocks = vi.hoisted(() => ({
   router: { push: vi.fn(), replace: vi.fn(), back: vi.fn() },
   refresh: vi.fn(),
   dispatch: vi.fn(),
+  userActions: {} as { signingOut?: boolean },
+  params: new URLSearchParams({ redirect: '/reader?ids=book1' }),
 }));
 
-vi.mock('next/navigation', () => ({
-  useSearchParams: () => new URLSearchParams({ redirect: '/reader?ids=book1' }),
-}));
+vi.mock('next/navigation', () => ({ useSearchParams: () => mocks.params }));
 vi.mock('@/hooks/useAppRouter', () => ({ useAppRouter: () => mocks.router }));
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: { getState: () => ({ viewStates: {} }) },
@@ -39,7 +39,7 @@ vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (key: string, params?: Record<string, string | number>) =>
     params ? key.replace(/\{\{(\w+)\}\}/g, (_match, name) => String(params[name] ?? '')) : key,
 }));
-vi.mock('@/hooks/useUserActions', () => ({ useUserActions: () => ({}) }));
+vi.mock('@/hooks/useUserActions', () => ({ useUserActions: () => mocks.userActions }));
 vi.mock('@/hooks/useAvailablePlans', () => ({
   useAvailablePlans: () => ({ availablePlans: [], iapAvailable: true }),
 }));
@@ -70,8 +70,16 @@ vi.mock('@/app/user/components/SyncCategoriesSection', () => ({
   SyncCategoriesSection: () => null,
 }));
 vi.mock('@/app/user/components/Checkout', () => ({ default: () => null }));
+vi.mock('@/app/user/components/gift/GiftCardsSection', () => ({ default: () => null }));
+vi.mock('@/libs/payment/gift/client', () => ({
+  claimGiftCards: vi.fn(),
+  fetchGiftCards: vi.fn(),
+  fetchGiftPrices: vi.fn().mockResolvedValue([]),
+}));
 
 afterEach(() => {
+  mocks.userActions = {};
+  mocks.params = new URLSearchParams({ redirect: '/reader?ids=book1' });
   cleanup();
   vi.clearAllMocks();
   vi.useRealTimers();
@@ -87,4 +95,35 @@ it('replaces itself with the login page when signed out, keeping the redirect', 
     `/auth?redirect=${encodeURIComponent('/reader?ids=book1')}`,
   );
   expect(mocks.router.push).not.toHaveBeenCalled();
+});
+
+// Signing out here opens the library; the login page in between is what the
+// reporter of #7726 called intrusive.
+it('stays out of the way while its Sign Out opens the library', () => {
+  vi.useFakeTimers();
+  mocks.userActions = { signingOut: true };
+  render(<ProfilePage />);
+
+  act(() => vi.advanceTimersByTime(1000));
+
+  expect(mocks.router.replace).not.toHaveBeenCalled();
+});
+
+// A gift link opened signed out comes back to the Gift Cards view with its
+// code once the user has signed in.
+it('keeps a gift link as the redirect', () => {
+  vi.useFakeTimers();
+  mocks.params = new URLSearchParams({ gift: 'ABCD1234EFGH5678' });
+  // The page takes the code out of its URL first, as a real router would.
+  mocks.router.replace.mockImplementationOnce((url: string) => {
+    mocks.params = new URLSearchParams(url.split('?')[1]);
+  });
+  const { rerender } = render(<ProfilePage />);
+  rerender(<ProfilePage />);
+
+  act(() => vi.advanceTimersByTime(1000));
+
+  expect(mocks.router.replace).toHaveBeenCalledWith(
+    `/auth?redirect=${encodeURIComponent('/user?gift=ABCD1234EFGH5678')}`,
+  );
 });

@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useAppRouter } from '@/hooks/useAppRouter';
-import { useKeyDownActions } from '@/hooks/useKeyDownActions';
 import { isCustomTTSAllowed } from '@/utils/access';
 import { navigateToLogin, navigateToProfile } from '@/utils/nav';
 import { useReaderStore } from '@/store/readerStore';
@@ -76,6 +75,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   const [ttsSkipInlineAnnotations, setTtsSkipInlineAnnotations] = useState(
     viewSettings.ttsSkipInlineAnnotations ?? false,
   );
+  const ttsHideTextAhead = viewSettings.ttsHideTextAhead ?? false;
   const [ttsHighlightStyle, setTtsHighlightStyle] = useState(
     viewSettings.ttsHighlightOptions.style,
   );
@@ -104,6 +104,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
       >,
       ttsSkipInlineAnnotations: setTtsSkipInlineAnnotations,
     });
+    saveViewSettings(envConfig, bookKey, 'ttsHideTextAhead', false, false, false);
   };
 
   useEffect(() => {
@@ -149,11 +150,9 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsSkipInlineAnnotations]);
 
-  // Android Back / Esc steps back to this panel instead of closing Settings.
-  useKeyDownActions({
-    enabled: showCustomServices,
-    onCancel: () => setShowCustomServices(false),
-  });
+  const handleHideTextAheadChange = (next: boolean) => {
+    saveViewSettings(envConfig, bookKey, 'ttsHideTextAhead', next, false, false);
+  };
 
   // Every engine's voices, for the Voices page and to name the default here.
   useEffect(() => {
@@ -288,6 +287,8 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
         onStyleChange={handleTTSStyleChange}
         onColorChange={handleTTSColorChange}
         onCustomColorsChange={handleCustomTtsColorsChange}
+        hideTextAhead={ttsHideTextAhead}
+        onHideTextAheadChange={handleHideTextAheadChange}
         data-setting-id='settings.tts.ttsHighlightStyle'
       />
 

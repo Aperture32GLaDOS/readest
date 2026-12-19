@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RiTranslate } from 'react-icons/ri';
+import { RiTranslate2 } from 'react-icons/ri';
 
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
@@ -41,16 +41,19 @@ const TranslationToggler = ({ bookKey }: { bookKey: string }) => {
     );
   }, [bookData, viewSettings.translationEnabled, viewSettings.translateTargetLang]);
 
+  // A greyed-out button the reader can't use only crowds the header (#8044).
+  // It stays while translation is on, so it can still be turned off.
+  if (!translationAvailable && !translationEnabled) return null;
+
   return (
     <Button
       icon={
-        <RiTranslate
+        <RiTranslate2
           className={translationEnabled ? 'text-blue-500' : 'text-base-content'}
           size={iconSize20}
         />
       }
       aria-label={_('Toggle Translation')}
-      disabled={!translationAvailable && !translationEnabled}
       onClick={() => setTranslationEnabled(!translationEnabled)}
       label={
         translationAvailable

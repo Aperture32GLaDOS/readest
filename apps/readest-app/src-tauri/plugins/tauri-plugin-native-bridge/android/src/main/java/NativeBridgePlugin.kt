@@ -63,6 +63,8 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.Plugin
+import app.tauri.plugin.PluginHandle
+import app.tauri.plugin.PluginManager
 import app.tauri.plugin.Invoke
 import app.tauri.PermissionState
 import org.json.JSONArray
@@ -162,6 +164,7 @@ class AnkiOutgoingNoteArg {
 @InvokeArg
 class AnkiAddNotesArgs {
     var deckName: String = ""
+    var modelId: Long? = null
     var notes: Array<AnkiOutgoingNoteArg> = emptyArray()
 }
 
@@ -174,6 +177,30 @@ class AnkiTagUpdateArg {
 @InvokeArg
 class AnkiUpdateTagsArgs {
     var notes: Array<AnkiTagUpdateArg> = emptyArray()
+}
+
+@InvokeArg
+class AnkiNoteFillArg {
+    var id: Long = 0
+    var word: String = ""
+    var language: String = ""
+}
+
+@InvokeArg
+class AnkiUpgradeNoteTypeArgs {
+    var notes: Array<AnkiNoteFillArg> = emptyArray()
+}
+
+@InvokeArg
+class AnkiEntryArg {
+    var id: Long = 0
+    var field: Int = -1
+    var entry: String = ""
+}
+
+@InvokeArg
+class AnkiSetEntriesArgs {
+    var notes: Array<AnkiEntryArg> = emptyArray()
 }
 
 @InvokeArg
@@ -295,6 +322,8 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
     private var nativePaper: NativePaperTurn? = null
     private val implementation = NativeBridge()
     private var webViewRef: WebView? = null
+    // A recreated activity still has the intent that launched the app.
+    private var launchIntentHandled = false
     private val billingManager by lazy {
         BillingManager(activity)
     }
@@ -383,6 +412,7 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         pluginScope.cancel()
         activity.application.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
         instance = null
+        destroyedHandle = handle
     }
 
     companion object {
@@ -400,6 +430,28 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         private var pendingFilePickerData: Intent? = null
         private var instance: NativeBridgePlugin? = null
         fun getInstance(): NativeBridgePlugin? = instance
+        private var destroyedHandle: PluginHandle? = null
+
+        /**
+         * Tauri creates its plugins once per process, but Android can recreate
+         * the activity in it (a system font size change, #9019), and this plugin
+         * would go on working on the destroyed one. Put a new plugin in its
+         * place; Tauri loads it with the new activity's WebView. A [recreated]
+         * activity still has the intent the destroyed one handled; a new one
+         * brings its own.
+         */
+        fun replaceDestroyed(activity: Activity, recreated: Boolean) {
+            val handle = destroyedHandle ?: return
+            destroyedHandle = null
+            val plugin = NativeBridgePlugin(activity)
+            plugin.launchIntentHandled = recreated
+            // A book to open that the destroyed page hadn't taken yet.
+            val destroyed = handle.instance as NativeBridgePlugin
+            synchronized(destroyed.pendingEventsLock) {
+                plugin.pendingEvents.putAll(destroyed.pendingEvents)
+            }
+            PluginManager.load(null, handle.name, plugin, handle.config)
+        }
 
         /** Asks a running app to publish a just-configured widget's snapshot. */
         fun notifyWidgetConfigured() {
@@ -420,13 +472,17 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
     override fun load(webView: WebView) {
         instance = this
         webViewRef = webView
-        webView.setOnTouchListener { _, event -> nativePaper?.touch(event); false }
+        webView.setOnTouchListener { _, event ->
+            nativePaper?.touch(event)
+            penController.onViewTouch(event)
+            false
+        }
         super.load(webView)
         inputManager = activity.getSystemService(Context.INPUT_SERVICE) as? InputManager
         gamepadConnected = hasConnectedGamepad()
         inputManager?.registerInputDeviceListener(gamepadInputListener, null)
         activity.application.registerActivityLifecycleCallbacks(lifecycleCallbacks)
-        handleIntent(activity.intent)
+        if (!launchIntentHandled) handleIntent(activity.intent)
         pendingFilePickerData?.let { data ->
             pendingFilePickerData = null
             emitFilePickerResult(data)
@@ -2183,6 +2239,20 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         JSObject().apply { put("decks", decks) }
     }
 
+    /** Every note type in the collection with its field names, for card profiles (#7849). */
+    @Command
+    fun anki_list_note_types(invoke: Invoke) = ankiCall(invoke) { cr ->
+        val types = JSArray()
+        AnkiDroidLink.listNoteTypes(cr).forEach { t ->
+            types.put(JSObject().apply {
+                put("id", t.id)
+                put("name", t.name)
+                put("fields", JSArray(t.fields))
+            })
+        }
+        JSObject().apply { put("noteTypes", types) }
+    }
+
     @Command
     fun anki_read_deck(invoke: Invoke) {
         val args = invoke.parseArgs(AnkiReadDeckArgs::class.java)
@@ -2191,6 +2261,7 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
             AnkiDroidLink.readNotes(cr, args.deckIds.toList()).forEach { n ->
                 notes.put(JSObject().apply {
                     put("id", n.id)
+                    put("mid", n.mid)
                     put("fields", JSArray(n.fields))
                     put("tags", n.tags)
                 })
@@ -2224,7 +2295,7 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         val args = invoke.parseArgs(AnkiAddNotesArgs::class.java)
         ankiCall(invoke) { cr ->
             val notes = args.notes.map { it.fields.toList() to it.tags.toList() }
-            JSObject().apply { put("added", AnkiDroidLink.addNotes(cr, args.deckName, notes)) }
+            JSObject().apply { put("added", AnkiDroidLink.addNotes(cr, args.deckName, args.modelId, notes)) }
         }
     }
 
@@ -2234,6 +2305,36 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         ankiCall(invoke) { cr ->
             val notes = args.notes.map { it.id to it.tags.toList() }
             JSObject().apply { put("updated", AnkiDroidLink.updateTags(cr, notes)) }
+        }
+    }
+
+    /** Whether the Readest note type is behind its current fields or template, plus its id and fields. */
+    @Command
+    fun anki_note_type(invoke: Invoke) = ankiCall(invoke) { cr ->
+        JSObject().apply {
+            put("outdated", AnkiDroidLink.noteTypeOutdated(cr))
+            AnkiDroidLink.findNoteType(cr)?.let { (mid, names) ->
+                put("id", mid)
+                put("fields", JSArray(names))
+            }
+        }
+    }
+
+    @Command
+    fun anki_set_entries(invoke: Invoke) {
+        val args = invoke.parseArgs(AnkiSetEntriesArgs::class.java)
+        ankiCall(invoke) { cr ->
+            val entries = args.notes.map { Triple(it.id, it.field, it.entry) }
+            JSObject().apply { put("updated", AnkiDroidLink.setEntries(cr, entries)) }
+        }
+    }
+
+    @Command
+    fun anki_upgrade_note_type(invoke: Invoke) {
+        val args = invoke.parseArgs(AnkiUpgradeNoteTypeArgs::class.java)
+        ankiCall(invoke) { cr ->
+            val fills = args.notes.map { Triple(it.id, it.word, it.language) }
+            JSObject().apply { put("updated", AnkiDroidLink.upgradeNoteType(cr, fills)) }
         }
     }
 
@@ -2643,6 +2744,17 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
         var height: Double = 0.0
         var strokeWidth: Double = 1.0
         var strokeColor: String = "#000000"
+        var marker: Boolean = false
+        var erasing: Boolean = false
+        var excludes: List<PenRectArgs> = emptyList()
+    }
+
+    @InvokeArg
+    class PenRectArgs {
+        var left: Double = 0.0
+        var top: Double = 0.0
+        var width: Double = 0.0
+        var height: Double = 0.0
     }
 
     /** Region and stroke width arrive in CSS px; the pen SDK works in view px. */
@@ -2665,8 +2777,20 @@ class NativeBridgePlugin(private val activity: Activity): Plugin(activity) {
                     (args.width * density).toFloat(),
                     (args.height * density).toFloat(),
                 ),
-                (args.strokeWidth * density).toFloat(),
-                color,
+                PenStyle(
+                    widthPx = (args.strokeWidth * density).toFloat(),
+                    color = color,
+                    marker = args.marker,
+                    erasing = args.erasing,
+                    excludes = args.excludes.map {
+                        PenRegion(
+                            (it.left * density).toFloat(),
+                            (it.top * density).toFloat(),
+                            (it.width * density).toFloat(),
+                            (it.height * density).toFloat(),
+                        )
+                    },
+                ),
             ) { points, kind -> emitPenBatch(points, kind, density) }
             invoke.resolve()
         }

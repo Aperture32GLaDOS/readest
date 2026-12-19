@@ -10,7 +10,9 @@ import { useReaderProgressStore } from '@/store/readerProgressStore';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useTranslation } from '@/hooks/useTranslation';
+import { useDrag } from '@/hooks/useDrag';
 import { getGridTemplate, getInsetEdges } from '@/utils/grid';
+import { getDirFromUILanguage } from '@/utils/rtl';
 import { getRendererLayout, isRendererSpread } from '@/utils/duo';
 import { useDuoPose } from '@/hooks/useDuoPose';
 import {
@@ -22,12 +24,18 @@ import {
 import { tauriSetWindowTitle } from '@/utils/window';
 import { useContentInsets } from '../hooks/useContentInsets';
 import { usePageOverflow } from '../hooks/usePageOverflow';
-import { type BottomCornerRadii, getCellCornerRadii, NO_CORNERS } from '../utils/footerBand';
+import {
+  type BottomCornerRadii,
+  footerReservesBand,
+  getCellCornerRadii,
+  NO_CORNERS,
+} from '../utils/footerBand';
 import SearchResultsNav from './sidebar/SearchResultsNav';
 import VimCommandLine from './VimCommandLine';
 import BooknotesNav from './sidebar/BooknotesNav';
 import FoliateViewer from './FoliateViewer';
 import HandwritingOverlay from './handwriting/HandwritingOverlay';
+import JumpReturn from './JumpReturn';
 import SectionInfo from './SectionInfo';
 import HeaderBar from './HeaderBar';
 import PageNavigationButtons from './PageNavigationButtons';
@@ -79,7 +87,6 @@ interface BooksGridProps {
  */
 interface BookCellProps {
   bookKey: string;
-  index: number;
   gridInsets: Insets;
   // The cell's insets for the toolbar chrome that shows with the status bar:
   // on iPhone Duo those recorded with the status bar shown, elsewhere the live
@@ -91,6 +98,7 @@ interface BookCellProps {
   screenInsets: Insets;
   // Rounded screen corners this cell's bottom edge meets.
   cornerRadii: BottomCornerRadii;
+  isTopLeft: boolean;
   appServiceHasRoundedWindow: boolean;
   isHoveredAnim: boolean;
   hoveredBookKey: string | null;
@@ -102,12 +110,12 @@ interface BookCellProps {
 
 const BookCellInner: React.FC<BookCellProps> = ({
   bookKey,
-  index,
   gridInsets: cellInsets,
   chromeInsets: chromeCellInsets,
   spansWidth,
   screenInsets,
   cornerRadii,
+  isTopLeft,
   appServiceHasRoundedWindow,
   isHoveredAnim,
   hoveredBookKey,
@@ -176,7 +184,7 @@ const BookCellInner: React.FC<BookCellProps> = ({
   const { viewInsets, contentInsets } = useContentInsets(viewSettings, gridInsets);
   // A fixed-layout page fills the screen in fit-page mode; zoomed in or
   // scrolled, its header and footer would cover its content, so they hide
-  // (#6596).
+  // (#6596), the footer only where it has no band of its own.
   const pageOverflowing = usePageOverflow(
     getView(bookKey)?.renderer,
     !!bookData?.isFixedLayout && !viewSettings?.vertical,
@@ -204,6 +212,12 @@ const BookCellInner: React.FC<BookCellProps> = ({
   );
   const showHeader = viewSettings.showHeader;
   const showFooter = viewSettings.showFooter;
+  // Vertical scrolled mode: the side strips stop where the text does, so they
+  // leave the horizontal scrollbar's ends (and the thumb there) visible (#7912).
+  const sideStripHeight =
+    viewSettings.vertical && viewSettings.scrolled && !viewSettings.hideScrollbar
+      ? `calc(100% - ${gridInsets.bottom + viewInsets.bottom * 1.5}px)`
+      : 'calc(100%)';
 
   return (
     <div
@@ -222,7 +236,7 @@ const BookCellInner: React.FC<BookCellProps> = ({
         gridInsets={chromeGridInsets}
         screenInsets={screenInsets}
         bookTitle={book.title}
-        isTopLeft={index === 0}
+        isTopLeft={isTopLeft}
         isHoveredAnim={isHoveredAnim}
         onCloseBook={onCloseBook}
         onGoToLibrary={onGoToLibrary}
@@ -251,8 +265,8 @@ const BookCellInner: React.FC<BookCellProps> = ({
               <div
                 className='bg-base-100 absolute left-0 top-0 h-full'
                 style={{
-                  width: `calc(${contentInsets.left + (viewSettings.doubleBorder ? 32 : 0)}px)`,
-                  height: `calc(100%)`,
+                  width: `calc(${Math.max(footerReservesBand(viewSettings) ? 16 : 0, contentInsets.left) + (viewSettings.doubleBorder ? 32 : 0)}px)`,
+                  height: sideStripHeight,
                 }}
               />
             )}
@@ -260,8 +274,8 @@ const BookCellInner: React.FC<BookCellProps> = ({
               <div
                 className='bg-base-100 absolute right-0 top-0 h-full'
                 style={{
-                  width: `calc(${contentInsets.right + (viewSettings.doubleBorder ? 32 : 0)}px)`,
-                  height: `calc(100%)`,
+                  width: `calc(${Math.max(showHeader ? 16 : 0, contentInsets.right) + (viewSettings.doubleBorder ? 32 : 0)}px)`,
+                  height: sideStripHeight,
                 }}
               />
             )}
@@ -273,7 +287,11 @@ const BookCellInner: React.FC<BookCellProps> = ({
             showFooter={showFooter}
             borderColor={viewSettings.borderColor}
             horizontalGap={horizontalGapPercent}
-            insets={{ ...viewInsets, top: gridInsets.top + viewInsets.top }}
+            insets={{
+              ...viewInsets,
+              top: gridInsets.top + viewInsets.top,
+              bottom: gridInsets.bottom + viewInsets.bottom,
+            }}
           />
         )}
         {showHeader && (
@@ -331,6 +349,7 @@ const BookCellInner: React.FC<BookCellProps> = ({
       <HandwritingOverlay bookKey={bookKey} gridInsets={gridInsets} />
       <BookmarkPullDown bookKey={bookKey} ribbonHidden={!!hoveredBookKey} slideRef={slideRef} />
       <PageNavigationButtons bookKey={bookKey} isDropdownOpen={isDropdownOpen} />
+      <JumpReturn bookKey={bookKey} gridInsets={gridInsets} />
       <SearchResultsNav bookKey={bookKey} gridInsets={gridInsets} />
       <VimCommandLine bookKey={bookKey} gridInsets={gridInsets} />
       <BooknotesNav bookKey={bookKey} gridInsets={gridInsets} toc={bookDoc.toc || []} />
@@ -353,10 +372,15 @@ const BookCellInner: React.FC<BookCellProps> = ({
 
 const BookCell = React.memo(BookCellInner);
 
-const getPerBookInsets = (bookKeys: string[], insets: Insets | null, aspectRatio: number) => {
+const getPerBookInsets = (
+  bookKeys: string[],
+  insets: Insets | null,
+  aspectRatio: number,
+  rtl: boolean,
+) => {
   if (!insets) return [];
   return bookKeys.map((_bookKey, index) => {
-    const { top, right, bottom, left } = getInsetEdges(index, bookKeys.length, aspectRatio);
+    const { top, right, bottom, left } = getInsetEdges(index, bookKeys.length, aspectRatio, rtl);
     return {
       top: top ? insets.top : 0,
       right: right ? insets.right : 0,
@@ -370,6 +394,17 @@ const cellSpansWidth = (index: number, count: number, aspectRatio: number) => {
   const { left, right } = getInsetEdges(index, count, aspectRatio);
   return left && right;
 };
+
+// The cell at the screen's top left, where macOS draws the traffic lights.
+const cellIsTopLeft = (index: number, count: number, aspectRatio: number, rtl: boolean) => {
+  const { top, left } = getInsetEdges(index, count, aspectRatio, rtl);
+  return top && left;
+};
+
+// Each of two books keeps at least this share of the screen, in percent.
+const MIN_SPLIT = 20;
+const clampSplit = (percent: number) =>
+  Math.round(Math.min(100 - MIN_SPLIT, Math.max(MIN_SPLIT, percent)));
 
 const BooksGrid: React.FC<BooksGridProps> = ({ bookKeys, onCloseBook, onGoToLibrary }) => {
   const _ = useTranslation();
@@ -392,7 +427,42 @@ const BooksGrid: React.FC<BooksGridProps> = ({ bookKeys, onCloseBook, onGoToLibr
   } = useThemeStore();
   const alwaysShowStatusBar = useSettingsStore((s) => s.settings.alwaysShowStatusBar);
   const aspectRatio = window.innerWidth / window.innerHeight;
-  const gridTemplate = getGridTemplate(bookKeys.length, aspectRatio);
+  // An RTL UI lays the books out from the right.
+  const uiRtl = getDirFromUILanguage() === 'rtl';
+  // Two books share the screen at the split the reader drags the divider to
+  // (#4991); side by side, or stacked on a portrait screen.
+  const [split, setSplit] = useState<number | null>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const isStacked = aspectRatio < 1;
+  const gridTemplate = getGridTemplate(bookKeys.length, aspectRatio, split);
+  const isRtl = () => !!gridRef.current && getComputedStyle(gridRef.current).direction === 'rtl';
+  // Where the divider was grabbed: it moves with the pointer from there, so a
+  // press off the seam doesn't make it jump.
+  const splitDragStartRef = useRef({ x: 0, y: 0, split: 50 });
+  const { handleDragStart, handleDragKeyDown: handleSplitKeyDown } = useDrag(
+    ({ clientX, clientY }) => {
+      const rect = gridRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const start = splitDragStartRef.current;
+      const moved = isStacked
+        ? (clientY - start.y) / rect.height
+        : (isRtl() ? start.x - clientX : clientX - start.x) / rect.width;
+      setSplit(clampSplit(start.split + moved * 100));
+    },
+    ({ key, step }) => {
+      const forward = isStacked ? 'ArrowDown' : isRtl() ? 'ArrowLeft' : 'ArrowRight';
+      const back = isStacked ? 'ArrowUp' : isRtl() ? 'ArrowRight' : 'ArrowLeft';
+      const delta = key === forward ? step : key === back ? -step : 0;
+      setSplit((prev) => clampSplit((prev ?? 50) + delta * 100));
+    },
+    undefined,
+    isStacked ? 'row-resize' : 'col-resize',
+  );
+  const handleSplitDragStart = (e: React.MouseEvent | React.TouchEvent) => {
+    const point = 'touches' in e ? e.touches[0]! : e;
+    splitDragStartRef.current = { x: point.clientX, y: point.clientY, split: split ?? 50 };
+    handleDragStart(e);
+  };
 
   useEffect(() => {
     if (!sideBarBookKey) return;
@@ -429,11 +499,11 @@ const BooksGrid: React.FC<BooksGridProps> = ({ bookKeys, onCloseBook, onGoToLibr
     [screenInsets, statusBarShownInsets, isIPhoneDuo, alwaysShowStatusBar, aspectRatio],
   );
   const perBookChromeInsets = useMemo<Insets[]>(
-    () => getPerBookInsets(bookKeys, chromeScreenInsets, aspectRatio),
+    () => getPerBookInsets(bookKeys, chromeScreenInsets, aspectRatio, uiRtl),
     // aspectRatio is recomputed every render but its value is window-derived
     // and won't change between resizes; including it explicitly so an
     // orientation change still busts the cache.
-    [bookKeys, chromeScreenInsets, aspectRatio],
+    [bookKeys, chromeScreenInsets, aspectRatio, uiRtl],
   );
   // On iPhone Duo the reading page keeps the top and side insets seen with the
   // status bar hidden, so showing the toolbar (and with it the status strip) does not
@@ -450,7 +520,7 @@ const BooksGrid: React.FC<BooksGridProps> = ({ bookKeys, onCloseBook, onGoToLibr
         window.innerWidth,
         window.innerHeight,
       );
-    return getPerBookInsets(bookKeys, readingInsets, aspectRatio);
+    return getPerBookInsets(bookKeys, readingInsets, aspectRatio, uiRtl);
   }, [
     bookKeys,
     screenInsets,
@@ -458,15 +528,16 @@ const BooksGrid: React.FC<BooksGridProps> = ({ bookKeys, onCloseBook, onGoToLibr
     isIPhoneDuo,
     alwaysShowStatusBar,
     aspectRatio,
+    uiRtl,
   ]);
 
   // Memoized like perBookGridInsets so the React.memo'd cells keep stable props.
   const perBookCornerRadii = useMemo<BottomCornerRadii[]>(
     () =>
       bookKeys.map((_bookKey, index) =>
-        getCellCornerRadii(index, bookKeys.length, aspectRatio, screenCornerRadius),
+        getCellCornerRadii(index, bookKeys.length, aspectRatio, screenCornerRadius, uiRtl),
       ),
-    [bookKeys, screenCornerRadius, aspectRatio],
+    [bookKeys, screenCornerRadius, aspectRatio, uiRtl],
   );
 
   useEffect(() => {
@@ -491,10 +562,14 @@ const BooksGrid: React.FC<BooksGridProps> = ({ bookKeys, onCloseBook, onGoToLibr
     gridTemplateRows: gridTemplate.rows,
   };
   const isHoveredAnim = bookKeys.length > 2;
+  // Stacked, a shown header starts its buttons 6px below the seam: while a
+  // book's bars are shown, the divider keeps to the 12px between them.
+  const barsAtSeam = isStacked && (!!hoveredBookKey || !!dropdownOpenBook);
   const appServiceHasRoundedWindow = !!appService?.hasRoundedWindow;
 
   return (
     <div
+      ref={gridRef}
       className={clsx('books-grid bg-base-100 relative grid h-full grow')}
       style={gridStyle}
       role='main'
@@ -504,12 +579,12 @@ const BooksGrid: React.FC<BooksGridProps> = ({ bookKeys, onCloseBook, onGoToLibr
         <BookCell
           key={bookKey}
           bookKey={bookKey}
-          index={index}
           gridInsets={perBookGridInsets[index]!}
           chromeInsets={perBookChromeInsets[index]!}
           spansWidth={cellSpansWidth(index, bookKeys.length, aspectRatio)}
           screenInsets={chromeScreenInsets ?? screenInsets}
           cornerRadii={perBookCornerRadii[index] ?? NO_CORNERS}
+          isTopLeft={cellIsTopLeft(index, bookKeys.length, aspectRatio, uiRtl)}
           appServiceHasRoundedWindow={appServiceHasRoundedWindow}
           isHoveredAnim={isHoveredAnim}
           hoveredBookKey={hoveredBookKey}
@@ -519,6 +594,31 @@ const BooksGrid: React.FC<BooksGridProps> = ({ bookKeys, onCloseBook, onGoToLibr
           onGoToLibrary={onGoToLibrary}
         />
       ))}
+      {bookKeys.length === 2 && (
+        <div
+          role='slider'
+          tabIndex={0}
+          aria-label={_('Resize Books')}
+          aria-orientation={isStacked ? 'vertical' : 'horizontal'}
+          aria-valuenow={split ?? 50}
+          aria-valuemin={MIN_SPLIT}
+          aria-valuemax={100 - MIN_SPLIT}
+          className={clsx(
+            'drag-handle absolute z-10 flex items-center justify-center',
+            isStacked
+              ? ['inset-x-0 cursor-row-resize', barsAtSeam ? '-mt-1.5 h-3' : '-mt-4 h-8']
+              : 'inset-y-0 -ms-4 w-8 cursor-col-resize',
+          )}
+          style={isStacked ? { top: `${split ?? 50}%` } : { insetInlineStart: `${split ?? 50}%` }}
+          onMouseDown={handleSplitDragStart}
+          onTouchStart={handleSplitDragStart}
+          onKeyDown={handleSplitKeyDown}
+        >
+          <div
+            className={clsx('bg-base-content/50 rounded-full', isStacked ? 'h-1 w-10' : 'h-10 w-1')}
+          />
+        </div>
+      )}
     </div>
   );
 };

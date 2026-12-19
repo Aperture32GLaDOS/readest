@@ -28,7 +28,10 @@ vi.mock('@/utils/event', () => ({
   eventDispatcher: { dispatch: vi.fn(), on: vi.fn(), off: vi.fn() },
 }));
 
-vi.mock('@/utils/misc', () => ({ getContentMd5: (s: string) => s }));
+vi.mock('@/utils/misc', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getContentMd5: (s: string) => s,
+}));
 
 vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ appService: null }) }));
 
@@ -39,8 +42,8 @@ vi.mock('@/app/reader/hooks/useTextTranslation', () => ({
 vi.mock('react-virtuoso', async () => {
   const ReactMod = await import('react');
   return {
-    Virtuoso: ReactMod.forwardRef((props: { totalCount: number }, _ref: React.Ref<unknown>) => {
-      renderedRowCount = props.totalCount;
+    Virtuoso: ReactMod.forwardRef((props: { data: unknown[] }, _ref: React.Ref<unknown>) => {
+      renderedRowCount = props.data.length;
       return null;
     }),
   };

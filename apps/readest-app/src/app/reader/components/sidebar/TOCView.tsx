@@ -1,4 +1,13 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
 import { useOverlayScrollbars } from 'overlayscrollbars-react';
 import 'overlayscrollbars/overlayscrollbars.css';
@@ -7,9 +16,16 @@ import { BookDoc, TOCItem } from '@/libs/document';
 import { BookProgress } from '@/types/book';
 import { useReaderStore } from '@/store/readerStore';
 import { useBookProgress } from '@/store/readerProgressStore';
+import { useBookDataStore } from '@/store/bookDataStore';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { eventDispatcher } from '@/utils/event';
+import { getChapterScreensVersion, subscribeChapterScreens } from '@/utils/chapterScreens';
+import {
+  getLocationScreenPages,
+  getScreenPageInfo,
+  usesScreenPages,
+} from '../../utils/screenPages';
 import { useTextTranslation } from '../../hooks/useTextTranslation';
 import {
   buildTOCDisplayItems,
@@ -113,8 +129,10 @@ const TOCView: React.FC<{
   );
   const [expandedItems, setExpandedItems] = useState<Set<string>>(initialScrollTarget.expanded);
   const [containerHeight, setContainerHeight] = useState(400);
-  const [containerWidth, setContainerWidth] = useState(0);
-  const thumbnailsPerRow = getThumbnailsPerRow(containerWidth);
+  // Undefined until measured: the list mounts only then, so it starts at the
+  // current page's row in the layout it shows.
+  const [containerWidth, setContainerWidth] = useState<number>();
+  const thumbnailsPerRow = getThumbnailsPerRow(containerWidth ?? 0);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const virtuosoRef = useRef<VirtuosoHandle | null>(null);
@@ -213,7 +231,7 @@ const TOCView: React.FC<{
 
   useTextTranslation(bookKey, containerRef.current, false, 'translation-target-toc');
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const updateHeight = () => {
       if (containerRef.current) {
         const rect = containerRef.current.getBoundingClientRect();
@@ -247,11 +265,24 @@ const TOCView: React.FC<{
     () => buildTOCListItems(toc, expandedItems, pageRanges, totalPages, thumbnailsPerRow),
     [toc, expandedItems, pageRanges, totalPages, thumbnailsPerRow],
   );
+  // With Stable Page Numbers off, items and the current position count the
+  // screen pages the footer shows.
+  const isFixedLayout = useBookDataStore((s) => !!s.getBookData(bookKey)?.isFixedLayout);
+  const screenPages = usesScreenPages(viewSettings, isFixedLayout, bookDoc.sections);
+  const screensVersion = useSyncExternalStore(subscribeChapterScreens, getChapterScreensVersion);
+  const locationScreenPages = useMemo(
+    () => (screenPages ? getLocationScreenPages(bookKey, bookDoc.sections) : null),
+    [screenPages, bookKey, bookDoc.sections, screensVersion],
+  );
+  const currentPageNumber =
+    screenPages && progress
+      ? getScreenPageInfo(bookKey, getView(bookKey), bookDoc.sections, progress).current + 1
+      : progress?.page;
   // Inject a "current position" row under the active item showing the current
   // reading page.
   const displayItems = useMemo(
-    () => buildTOCDisplayItems(flatItems, activeHref, progress?.page),
-    [flatItems, activeHref, progress?.page],
+    () => buildTOCDisplayItems(flatItems, activeHref, currentPageNumber),
+    [flatItems, activeHref, currentPageNumber],
   );
   // Keep the refs read by the OverlayScrollbars `initialized` callback current.
   activeHrefRef.current = activeHref;
@@ -275,7 +306,7 @@ const TOCView: React.FC<{
     (item: TOCItem) => {
       eventDispatcher.dispatch('navigate', { bookKey, href: item.href });
       if (item.href) {
-        getView(bookKey)?.goTo(item.href);
+        getView(bookKey)?.goTo(item.href, { focus: true });
       }
     },
     [bookKey, getView],
@@ -293,7 +324,7 @@ const TOCView: React.FC<{
     const location = getProgress(bookKey)?.location;
     if (!location) return;
     eventDispatcher.dispatch('navigate', { bookKey, cfi: location });
-    getView(bookKey)?.goTo(location);
+    getView(bookKey)?.goTo(location, { focus: true });
   }, [bookKey, getView, getProgress]);
 
   // The list is one Tab stop. Keys move a focus marker between rows
@@ -416,84 +447,91 @@ const TOCView: React.FC<{
   return (
     <div ref={containerRef} className='toc-list rounded-sm'>
       <div ref={osRootRef} data-overlayscrollbars-initialize='' style={{ height: containerHeight }}>
-        <Virtuoso
-          ref={virtuosoRef}
-          scrollerRef={handleScrollerRef}
-          role={hasRows ? 'tree' : undefined}
-          aria-label={hasRows ? _('Table of Contents') : undefined}
-          aria-activedescendant={hasRows ? `${treeId}-${focusIndex}` : undefined}
-          tabIndex={hasRows ? 0 : -1}
-          className='group outline-none'
-          onKeyDown={handleTreeKeyDown}
-          onFocus={handleTreeFocus}
-          onMouseDown={handleTreeMouseDown}
-          initialTopMostItemIndex={
-            initialScrollTarget.index > 0
-              ? { index: initialScrollTarget.index, align: 'center' }
-              : 0
-          }
-          rangeChanged={({ startIndex, endIndex }) => {
-            visibleCenterRef.current = Math.floor((startIndex + endIndex) / 2);
-          }}
-          onScroll={() => {
-            // A scroll arriving while a pending auto-scroll is still queued
-            // (idx === -1, waiting on flatItems to expand) normally means the
-            // user is now driving — drop the queued auto-scroll so the next
-            // render doesn't yank them away. But auto-expanding the current
-            // volume on open grows the list and emits a synthetic scroll with
-            // no gesture behind it; ignore that so the initial auto-scroll
-            // survives. A real user scroll still cancels it via userInputRef.
-            if (pendingScrollRef.current && !userInputRef.current) return;
-            pendingScrollRef.current = false;
-            userScrolledRef.current = true;
-            if (scrollCooldownRef.current) clearTimeout(scrollCooldownRef.current);
-            scrollCooldownRef.current = setTimeout(() => {
-              userScrolledRef.current = false;
-            }, 10000);
-          }}
-          style={{ height: containerHeight }}
-          totalCount={displayItems.length}
-          itemContent={(index) => {
-            const row = displayItems[index]!;
-            if (isPageThumbnailsItem(row)) {
-              return (
-                <PageThumbnailsRow
-                  bookKey={bookKey}
-                  bookDoc={bookDoc}
-                  depth={row.depth}
-                  pages={row.pages}
-                  columns={thumbnailsPerRow}
-                  currentPage={currentPage}
-                  onPageClick={handlePageClick}
-                />
-              );
+        {containerWidth !== undefined && (
+          <Virtuoso
+            ref={virtuosoRef}
+            scrollerRef={handleScrollerRef}
+            role={hasRows ? 'tree' : undefined}
+            aria-label={hasRows ? _('Table of Contents') : undefined}
+            aria-activedescendant={hasRows ? `${treeId}-${focusIndex}` : undefined}
+            tabIndex={hasRows ? 0 : -1}
+            className='group outline-none'
+            onKeyDown={handleTreeKeyDown}
+            onFocus={handleTreeFocus}
+            onMouseDown={handleTreeMouseDown}
+            initialTopMostItemIndex={
+              initialScrollTarget.index > 0
+                ? {
+                    index: Math.max(0, findActiveRowIndex(displayItems, activeHref, currentPage)),
+                    align: 'center',
+                  }
+                : 0
             }
-            const id = `${treeId}-${index}`;
-            if (isCurrentPositionItem(row)) {
+            rangeChanged={({ startIndex, endIndex }) => {
+              visibleCenterRef.current = Math.floor((startIndex + endIndex) / 2);
+            }}
+            onScroll={() => {
+              // A scroll arriving while a pending auto-scroll is still queued
+              // (idx === -1, waiting on flatItems to expand) normally means the
+              // user is now driving — drop the queued auto-scroll so the next
+              // render doesn't yank them away. But auto-expanding the current
+              // volume on open grows the list and emits a synthetic scroll with
+              // no gesture behind it; ignore that so the initial auto-scroll
+              // survives. A real user scroll still cancels it via userInputRef.
+              if (pendingScrollRef.current && !userInputRef.current) return;
+              pendingScrollRef.current = false;
+              userScrolledRef.current = true;
+              if (scrollCooldownRef.current) clearTimeout(scrollCooldownRef.current);
+              scrollCooldownRef.current = setTimeout(() => {
+                userScrolledRef.current = false;
+              }, 10000);
+            }}
+            style={{ height: containerHeight }}
+            data={displayItems}
+            itemContent={(index, row) => {
+              if (isPageThumbnailsItem(row)) {
+                return (
+                  <PageThumbnailsRow
+                    bookKey={bookKey}
+                    bookDoc={bookDoc}
+                    depth={row.depth}
+                    pages={row.pages}
+                    columns={thumbnailsPerRow}
+                    currentPage={currentPage}
+                    onPageClick={handlePageClick}
+                  />
+                );
+              }
+              const id = `${treeId}-${index}`;
+              if (isCurrentPositionItem(row)) {
+                return (
+                  <CurrentPositionRow
+                    id={id}
+                    isFocused={index === focusIndex}
+                    depth={row.depth}
+                    page={row.page}
+                    onClick={handleCurrentPositionClick}
+                  />
+                );
+              }
               return (
-                <CurrentPositionRow
+                <StaticListRow
                   id={id}
                   isFocused={index === focusIndex}
-                  depth={row.depth}
-                  page={row.page}
-                  onClick={handleCurrentPositionClick}
+                  bookKey={bookKey}
+                  flatItem={row}
+                  activeHref={activeHref}
+                  screenPage={
+                    row.item.location ? locationScreenPages?.get(row.item.location) : undefined
+                  }
+                  onToggleExpand={handleToggleExpand}
+                  onItemClick={handleItemClick}
                 />
               );
-            }
-            return (
-              <StaticListRow
-                id={id}
-                isFocused={index === focusIndex}
-                bookKey={bookKey}
-                flatItem={row}
-                activeHref={activeHref}
-                onToggleExpand={handleToggleExpand}
-                onItemClick={handleItemClick}
-              />
-            );
-          }}
-          overscan={500}
-        />
+            }}
+            overscan={500}
+          />
+        )}
       </div>
     </div>
   );

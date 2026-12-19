@@ -44,12 +44,14 @@ export const bookshelfName = (shelf: BookshelfDefinition) =>
         : shelf.id === FINISHED_BOOKSHELF_ID
           ? _('Finished books')
           : _('Default'));
+// The View menu's layout for shelves that aren't a carousel.
+export const viewModeLayout = (viewMode: string | undefined | null): BookshelfLayout =>
+  viewMode === 'list' || viewMode === 'masonry' ? viewMode : 'grid';
 // Keep existing serialized layouts compatible; only Carousel is a per-shelf choice.
 export const resolveBookshelfLayout = (
   shelf: BookshelfDefinition,
   viewMode: string | undefined | null,
-): BookshelfLayout =>
-  shelf.layout === 'carousel' ? 'carousel' : viewMode === 'list' ? 'list' : 'grid';
+): BookshelfLayout => (shelf.layout === 'carousel' ? 'carousel' : viewModeLayout(viewMode));
 export const BOOKSHELF_SORT_LABELS: Record<LibrarySortByType, string> = {
   custom: _('Custom'),
   title: _('Title'),
@@ -95,7 +97,7 @@ const ruleSchema: z.ZodType<BookshelfRule> = z
     value: z.union([z.string().max(4000), z.number().finite(), z.boolean()]).optional(),
     unit: z.enum(['days', 'months', 'years']).optional(),
   })
-  .strict()
+  .loose()
   .refine(
     (rule) => {
       const field = getBookshelfField(rule.field, rule.kind);
@@ -138,7 +140,7 @@ const groupSchema = (depth: number): z.ZodType<BookshelfFilterGroup> =>
         .min(depth ? 1 : 0, { message: _('Complete every filter condition.') })
         .max(50),
     })
-    .strict();
+    .loose();
 const bookshelfSortSchema = z
   .object({
     by: z.enum(Object.values(LibrarySortByType).filter((value) => value !== 'custom')),
@@ -149,7 +151,9 @@ const bookshelfSortSchema = z
     ]),
     thenAscending: z.boolean(),
   })
-  .strict();
+  .loose();
+// Every synced shelf object is loose: devices update at different times, and a
+// field added by a newer version must not hide the shelf or be dropped on edit.
 export const persistedBookshelfSchema: z.ZodType<BookshelfDefinition> = z
   .object({
     id: bookshelfIdSchema,
@@ -161,6 +165,7 @@ export const persistedBookshelfSchema: z.ZodType<BookshelfDefinition> = z
     skeuomorphicCovers: z.boolean().optional(),
     showPageCount: z.boolean().optional(),
     plainPlaceholderCovers: z.boolean().optional(),
+    coverOnly: z.boolean().optional(),
     filters: groupSchema(0),
     useGlobalGrouping: z.boolean().optional(),
     groupBy: z.enum(Object.values(LibraryGroupByType)).optional(),
@@ -170,7 +175,7 @@ export const persistedBookshelfSchema: z.ZodType<BookshelfDefinition> = z
     exclusive: z.boolean(),
     includeExclusiveBooks: z.boolean(),
   })
-  .strict()
+  .loose()
   .refine((s) => isBuiltinBookshelf(s.id) || !!s.name.trim(), {
     message: _('Enter a bookshelf name.'),
   })
@@ -293,7 +298,9 @@ export const defaultBookshelves = (settings: Partial<SystemSettings>): Bookshelf
     skeuomorphicCovers: settings.librarySkeuomorphicCovers ?? false,
     coverFit: settings.libraryCoverFit || 'crop',
     hideCovers: settings.libraryHideCovers ?? false,
-    layout: settings.libraryViewMode || 'grid',
+    // Synced definitions only accept the stored layouts; older clients would
+    // drop a Default shelf saved as Masonry and show no books.
+    layout: settings.libraryViewMode === 'list' ? 'list' : 'grid',
     sort: {
       by:
         (settings.librarySortByAuto ?? true) && settings.libraryGroupBy === 'series'

@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import FoliateViewer from '@/app/reader/components/FoliateViewer';
 import { useFoliateEvents } from '@/app/reader/hooks/useFoliateEvents';
+import { setBookProgress, useReaderProgressStore } from '@/store/readerProgressStore';
+import type { BookProgress } from '@/types/book';
 
 const { setProgress, readerState, wipe, linked } = vi.hoisted(() => {
   const setProgress = vi.fn();
@@ -15,7 +17,8 @@ const { setProgress, readerState, wipe, linked } = vi.hoisted(() => {
     commitRef: null as { current: (() => void) | null } | null,
   };
   // A book open in parallel reading with this one.
-  const linked = { keys: new Set<string>(), goTo: vi.fn() };
+  // `offset`: the section gap kept since Enter Parallel Sync (#4991).
+  const linked = { keys: new Set<string>(), offset: 0, goTo: vi.fn() };
   return {
     setProgress,
     wipe,
@@ -38,10 +41,10 @@ vi.mock('@/store/bookDataStore', () => ({
   useBookDataStore: (select: (s: { getBookData: () => null }) => unknown) =>
     select({ getBookData: () => null }),
 }));
-vi.mock('@/store/parallelViewStore', () => ({
-  useParallelViewStore: (select: (s: { getParallels: () => Set<string> }) => unknown) =>
-    select({ getParallels: () => linked.keys }),
-}));
+vi.mock('@/store/parallelViewStore', () => {
+  const state = { getParallels: () => linked.keys, getSectionOffset: () => linked.offset };
+  return { useParallelViewStore: (select: (s: typeof state) => unknown) => select(state) };
+});
 vi.mock('@/store/settingsStore', () => ({ useSettingsStore: () => ({ settings: {} }) }));
 vi.mock('@/store/themeStore', () => {
   const state = { isIPhoneDuo: false, duoFold: null, safeAreaInsets: null };
@@ -91,6 +94,7 @@ vi.mock('@/app/reader/hooks/useIframeEvents', () => ({
   useOpenMediaEvent: () => {},
 }));
 vi.mock('@/app/reader/hooks/useCapturedTurn', () => ({ useCapturedTurn: () => {} }));
+vi.mock('@/app/reader/hooks/useFormFields', () => ({ useFormFields: () => {} }));
 vi.mock('@/app/reader/hooks/usePagination', () => ({ usePagination: () => ({}) }));
 vi.mock('@/app/reader/hooks/useProgressSync', () => ({ useProgressSync: () => {} }));
 vi.mock('@/app/reader/hooks/useABSProgressSync', () => ({ useABSProgressSync: () => {} }));
@@ -123,6 +127,11 @@ const props = {
 const relocate = (detail: object) => {
   const handlers = vi.mocked(useFoliateEvents).mock.lastCall?.[1];
   act(() => handlers?.onRelocate?.(new CustomEvent('relocate', { detail })));
+};
+
+const preview = (detail: object | null) => {
+  const handlers = vi.mocked(useFoliateEvents).mock.lastCall?.[1];
+  act(() => handlers?.onPreview?.(new CustomEvent('preview', { detail })));
 };
 
 const rendererRelocate = (detail: object) => {
@@ -213,6 +222,7 @@ describe('reader relocation during an Auto Scroll wipe', () => {
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
     wipe.ahead = false;
     linked.keys = new Set();
+    linked.offset = 0;
   });
   afterEach(() => {
     cleanup();
@@ -265,5 +275,95 @@ describe('reader relocation during an Auto Scroll wipe', () => {
     wipe.ahead = false;
     wipe.commitRef?.current?.();
     expect(linked.goTo).not.toHaveBeenCalled();
+  });
+});
+
+// A native page turn paints the next page under its cover to capture it, with
+// the header and footer over it (#8068).
+describe('page preview under a native page turn', () => {
+  const tocItem = { label: 'Chapter 2', href: 'ch2.xhtml' };
+  const next = {
+    cfi: 'epubcfi(/6/8!/4/2,/1:0,/3:10)',
+    location: { current: 8, next: 10, total: 10 },
+    section: { current: 3, total: 4 },
+    time: { section: 0.5, total: 0.5 },
+    fraction: 1,
+    tocItem,
+    pageItem: null,
+    page: 4,
+    pages: 5,
+    atEnd: true,
+  };
+  const previewed = () => useReaderProgressStore.getState().previews['test-book'];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setBookProgress('test-book', {
+      location: 'epubcfi(/6/6)',
+      sectionLabel: 'Chapter 1',
+      sectionHref: 'ch1.xhtml',
+      pageinfo: { current: 7, next: 8, total: 10 },
+    } as BookProgress);
+  });
+  afterEach(() => {
+    cleanup();
+    setBookProgress('test-book', null);
+  });
+
+  it('shows the previewed page in the chrome until the reading position is back', () => {
+    render(<FoliateViewer {...props} />);
+    preview(next);
+
+    expect(previewed()).toMatchObject({
+      progress: {
+        // The previewed page's own CFI, which the bookmark ribbon matches (#8076).
+        location: next.cfi,
+        sectionLabel: 'Chapter 2',
+        sectionHref: 'ch2.xhtml',
+        section: next.section,
+        // The book's last page reads total / total, as a relocation there does.
+        pageinfo: { current: 9, next: 10, total: 10 },
+        timeinfo: next.time,
+        fraction: 1,
+        page: 10,
+      },
+      page: 4,
+      pages: 5,
+      atEnd: true,
+    });
+
+    preview(null);
+    expect(previewed()).toBeNull();
+    // Display only: the reading position never moved.
+    expect(setProgress).not.toHaveBeenCalled();
+  });
+});
+
+describe('parallel reading', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    wipe.ahead = false;
+    linked.keys = new Set(['test-book', 'linked-book']);
+    linked.offset = 0;
+  });
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('moves a linked book to the same section and position', () => {
+    render(<FoliateViewer {...props} />);
+    rendererRelocate({ reason: 'page', index: 4, fraction: 0.25 });
+
+    expect(linked.goTo).toHaveBeenCalledWith({ index: 4, anchor: 0.25 });
+  });
+
+  // One book open twice, its English half beside its Swedish half: Enter
+  // Parallel Sync keeps the two halves apart.
+  it('moves a linked book by the section gap kept since sync was entered (#4991)', () => {
+    linked.offset = 10;
+    render(<FoliateViewer {...props} />);
+    rendererRelocate({ reason: 'page', index: 4, fraction: 0.25 });
+
+    expect(linked.goTo).toHaveBeenCalledWith({ index: 14, anchor: 0.25 });
   });
 });
